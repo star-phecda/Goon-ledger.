@@ -1,0 +1,6 @@
+{
+  "name": "Gooner Ledger",
+  "description": "Privacy-first editorial adult habit and urge tracker with interactive analytics, goals, and a humorous accountability companion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
