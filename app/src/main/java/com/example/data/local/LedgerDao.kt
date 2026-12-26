@@ -26,6 +26,12 @@ interface LedgerDao {
     @Query("SELECT * FROM achievement_unlocks ORDER BY unlockedAtMillis DESC")
     fun observeAchievements(): Flow<List<AchievementUnlockEntity>>
 
+    @Query("SELECT * FROM reminder_configs WHERE id = 1")
+    fun observeReminderConfig(): Flow<ReminderConfigEntity?>
+
+    @Query("SELECT * FROM reminder_configs WHERE id = 1")
+    suspend fun getReminderConfigOnce(): ReminderConfigEntity?
+
     @Query("SELECT * FROM activities ORDER BY timestampMillis DESC")
     suspend fun getAllActivitiesOnce(): List<ActivityEntity>
 
@@ -62,6 +68,9 @@ interface LedgerDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCheckIn(entity: CheckInEntity): Long
 
+    @Update
+    suspend fun updateCheckIn(entity: CheckInEntity)
+
     @Delete
     suspend fun deleteCheckIn(entity: CheckInEntity)
 
@@ -76,6 +85,9 @@ interface LedgerDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAchievement(entity: AchievementUnlockEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertReminderConfig(config: ReminderConfigEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertActivities(items: List<ActivityEntity>)

@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -7,13 +8,16 @@ import com.example.data.local.AchievementUnlockEntity
 import com.example.data.local.ActivityEntity
 import com.example.data.local.CheckInEntity
 import com.example.data.local.GoalEntity
+import com.example.data.local.ReminderConfigEntity
 import com.example.data.local.UrgeEntity
 import com.example.data.model.AchievementSpec
 import com.example.data.model.ActivityCategory
+import com.example.data.model.CommentaryFrequency
 import com.example.data.model.GoalType
 import com.example.data.model.LedgerSettings
 import com.example.data.model.MoodType
 import com.example.data.model.RoastIntensity
+import com.example.data.model.UrgeOutcome
 import com.example.data.repository.LedgerRepository
 import com.example.domain.AchievementEvaluator
 import com.example.domain.AnalyticsEngine
@@ -22,6 +26,8 @@ import com.example.domain.LedgerStats
 import com.example.domain.PersonalityEngine
 import com.example.domain.PersonalityMessage
 import com.example.domain.ReactionEvent
+import com.example.notifications.ReminderScheduler
+import com.example.ui.components.MascotExpression
 import com.example.ui.theme.ThemePreference
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +42,7 @@ import kotlinx.coroutines.launch
 data class LedgerUiState(
     val isLoading: Boolean = true,
     val settings: LedgerSettings = LedgerSettings(),
+    val reminderConfig: ReminderConfigEntity = ReminderConfigEntity(),
     val isUnlocked: Boolean = false,
     val pinError: String? = null,
     val activities: List<ActivityEntity> = emptyList(),
@@ -46,18 +53,29 @@ data class LedgerUiState(
     val stats: LedgerStats = AnalyticsEngine.compute(emptyList(), emptyList(), emptyList(), emptyList()),
     val bannerMessage: PersonalityMessage = PersonalityEngine.react(ReactionEvent.EMPTY_LEDGER, RoastIntensity.SAVAGE),
     val activeReactionDialog: PersonalityMessage? = null,
+    val showRoastStage: Boolean = false,
+    val roastMessage: PersonalityMessage? = null,
     val newlyUnlockedBadge: AchievementSpec? = null,
     val surpriseMessage: String? = null,
+    val surpriseExpression: MascotExpression = MascotExpression.CURIOUS,
+    val suggestLogActivityAfterUrge: UrgeEntity? = null,
 )
 
-class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
+class LedgerViewModel(
+    private val appContext: Application,
+    private val repository: LedgerRepository,
+) : ViewModel() {
 
     private val isUnlockedState = MutableStateFlow(false)
     private val pinErrorState = MutableStateFlow<String?>(null)
     private val activeReactionState = MutableStateFlow<PersonalityMessage?>(null)
+    private val showRoastStageState = MutableStateFlow(false)
+    private val roastMessageState = MutableStateFlow<PersonalityMessage?>(null)
     private val newlyUnlockedBadgeState = MutableStateFlow<AchievementSpec?>(null)
-    private val surpriseMessageState = MutableStateFlow<String?>(null)
+    private val surpriseState = MutableStateFlow<Pair<String, MascotExpression>?>(null)
     private val roastSeedState = MutableStateFlow(0)
+    private val suggestActivityUrgeState = MutableStateFlow<UrgeEntity?>(null)
+    private val lastAmbientTimestamp = MutableStateFlow(0L)
 
     private val _snackbarEvents = MutableSharedFlow<String>()
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
@@ -74,27 +92,37 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
 
     private val metaFlow = combine(
         repository.settings,
+        repository.reminderConfig,
         isUnlockedState,
         pinErrorState,
         activeReactionState,
+    ) { settings, reminder, unlocked, pinErr, reaction ->
+        MetaState(settings, reminder ?: ReminderConfigEntity(), unlocked, pinErr, reaction)
+    }
+
+    private val overlayFlow = combine(
         newlyUnlockedBadgeState,
-    ) { settings, unlocked, pinErr, reaction, badge ->
-        MetaState(settings, unlocked, pinErr, reaction, badge)
+        surpriseState,
+        showRoastStageState,
+        roastMessageState,
+        suggestActivityUrgeState,
+    ) { badge, surprise, showRoast, roastMsg, urgeSuggest ->
+        OverlayState(badge, surprise, showRoast, roastMsg, urgeSuggest)
     }
 
     val uiState: StateFlow<LedgerUiState> = combine(
         dataFlow,
         metaFlow,
-        surpriseMessageState,
+        overlayFlow,
         roastSeedState,
-    ) { data, meta, surprise, seed ->
+    ) { data, meta, overlay, seed ->
         val stats = AnalyticsEngine.compute(
             activities = data.activities,
             urges = data.urges,
             checkIns = data.checkIns,
             goals = data.goals,
         )
-        val effectiveUnlocked = if (!meta.settings.hasPinEnabled) true else meta.unlocked
+        val effectiveUnlocked = if (!meta.settings.hasPinEnabled && !meta.settings.biometricEnabled) true else meta.unlocked
         val banner = PersonalityEngine.bannerCommentary(
             stats = stats,
             intensity = meta.settings.roastIntensity,
@@ -104,6 +132,7 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
         LedgerUiState(
             isLoading = false,
             settings = meta.settings,
+            reminderConfig = meta.reminderConfig,
             isUnlocked = effectiveUnlocked,
             pinError = meta.pinError,
             activities = data.activities,
@@ -114,8 +143,12 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
             stats = stats,
             bannerMessage = banner,
             activeReactionDialog = meta.reaction,
-            newlyUnlockedBadge = meta.badge,
-            surpriseMessage = if (meta.settings.surprisesEnabled) surprise else null,
+            showRoastStage = overlay.showRoastStage,
+            roastMessage = overlay.roastMessage,
+            newlyUnlockedBadge = overlay.badge,
+            surpriseMessage = if (meta.settings.surprisesEnabled) overlay.surprise?.first else null,
+            surpriseExpression = overlay.surprise?.second ?: MascotExpression.CURIOUS,
+            suggestLogActivityAfterUrge = overlay.suggestUrge,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -165,8 +198,8 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
     }
 
     fun submitPinAttempt(pin: String) {
-        val currentHash = uiState.value.settings.pinHash
-        if (repository.verifyPin(pin, currentHash)) {
+        val s = uiState.value.settings
+        if (repository.verifyPin(pin, s.pinHash, s.pinSalt)) {
             pinErrorState.value = null
             isUnlockedState.value = true
         } else {
@@ -174,40 +207,55 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
         }
     }
 
+    fun unlockWithBiometric() {
+        pinErrorState.value = null
+        isUnlockedState.value = true
+    }
+
     fun lockNow() {
-        if (uiState.value.settings.hasPinEnabled) {
+        if (uiState.value.settings.hasPinEnabled || uiState.value.settings.biometricEnabled) {
             isUnlockedState.value = false
         }
     }
 
-    fun triggerRoastMe() {
+    fun openRoastMe() {
         val seed = roastSeedState.value + 1
         roastSeedState.value = seed
         val state = uiState.value
-        activeReactionState.value = PersonalityEngine.generateDataGroundedRoast(
+        roastMessageState.value = PersonalityEngine.generateDataGroundedRoast(
             stats = state.stats,
             intensity = state.settings.roastIntensity,
             discreetMode = state.settings.discreetMode,
             seed = seed,
         )
+        showRoastStageState.value = true
+    }
+
+    fun nextRoast() {
+        openRoastMe()
+    }
+
+    fun dismissRoastStage() {
+        showRoastStageState.value = false
     }
 
     fun triggerSectionSurprise(section: String) {
         val state = uiState.value
-        if (!state.settings.surprisesEnabled) return
-        val seed = roastSeedState.value + section.hashCode()
-        if (seed % 3 == 0 || state.stats.hasAnyData) {
-            surpriseMessageState.value = PersonalityEngine.surpriseWhisper(
-                section = section,
-                intensity = state.settings.roastIntensity,
-                stats = state.stats,
-                seed = seed,
-            )
+        if (!state.settings.surprisesEnabled || !state.settings.mascotEnabled) return
+        val now = System.currentTimeMillis()
+        // Cooldown prevents repetitive ambient commentary
+        if (now - lastAmbientTimestamp.value < 25_000L && state.settings.commentaryFrequency != CommentaryFrequency.CHATTY) {
+            return
+        }
+        val seed = roastSeedState.value + section.hashCode() + (now % 100).toInt()
+        if ((seed % 100) < state.settings.commentaryFrequency.chancePercent) {
+            lastAmbientTimestamp.value = now
+            surpriseState.value = PersonalityEngine.ambientWhisper(section, state.settings.roastIntensity, seed)
         }
     }
 
     fun dismissSurprise() {
-        surpriseMessageState.value = null
+        surpriseState.value = null
     }
 
     fun dismissReactionDialog() {
@@ -218,6 +266,51 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
         newlyUnlockedBadgeState.value = null
     }
 
+    fun dismissSuggestActivityDialog() {
+        suggestActivityUrgeState.value = null
+    }
+
+    fun completeOnboarding(
+        categories: Set<ActivityCategory>,
+        initialGoal: Pair<GoalType, Int>?,
+        intensity: RoastIntensity,
+        theme: ThemePreference,
+        pin: String?,
+        biometricEnabled: Boolean,
+    ) {
+        viewModelScope.launch {
+            repository.setSelectedCategories(categories)
+            repository.setRoastIntensity(intensity)
+            repository.setThemePreference(theme)
+            if (!pin.isNullOrBlank()) repository.setPin(pin)
+            repository.setBiometricEnabled(biometricEnabled)
+            if (initialGoal != null) {
+                repository.insertGoal(
+                    GoalEntity(
+                        title = initialGoal.first.label,
+                        type = initialGoal.first.name,
+                        targetValue = initialGoal.second.coerceAtLeast(1),
+                        periodDays = if (initialGoal.first == GoalType.WEEKLY_LIMIT) 7 else 1,
+                        createdAtMillis = System.currentTimeMillis(),
+                        isActive = true,
+                    )
+                )
+            }
+            repository.setOnboardingComplete(true)
+            isUnlockedState.value = true
+        }
+    }
+
+    fun skipOnboarding() {
+        viewModelScope.launch {
+            repository.setOnboardingComplete(true)
+            isUnlockedState.value = true
+        }
+    }
+
+    /**
+     * Keeps DailyCheckIn strictly separate from ActivityEntity and UrgeEntity.
+     */
     fun submitDailyCheckIn(
         mood: MoodType,
         urgeIntensity: Int,
@@ -239,27 +332,6 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
                     notes = notes.trim(),
                 )
             )
-            if (actedOnUrge) {
-                repository.insertActivity(
-                    ActivityEntity(
-                        timestampMillis = now,
-                        category = ActivityCategory.SOLO_IMPULSE.name,
-                        durationMinutes = 15,
-                        trigger = triggers.firstOrNull(),
-                        notes = notes.trim(),
-                    )
-                )
-            } else if (urgeIntensity >= 4) {
-                repository.insertUrge(
-                    UrgeEntity(
-                        timestampMillis = now,
-                        intensity = urgeIntensity,
-                        trigger = triggers.firstOrNull() ?: "Random Spark",
-                        resisted = true,
-                        notes = notes.trim(),
-                    )
-                )
-            }
             val event = if (actedOnUrge) ReactionEvent.CHECK_IN_ACTED else ReactionEvent.CHECK_IN_CLEAN
             val settings = uiState.value.settings
             activeReactionState.value = PersonalityEngine.react(
@@ -268,7 +340,7 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
                 discreetMode = settings.discreetMode,
                 seed = (now % 97).toInt(),
             )
-            _snackbarEvents.emit("Daily check-in recorded")
+            _snackbarEvents.emit("Daily check-in saved")
         }
     }
 
@@ -278,6 +350,7 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
         category: ActivityCategory,
         durationMinutes: Int,
         trigger: String?,
+        mood: String?,
         notes: String,
     ) {
         viewModelScope.launch {
@@ -289,10 +362,11 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
                 durationMinutes = durationMinutes.coerceAtLeast(1),
                 trigger = trigger?.takeIf { it.isNotBlank() },
                 notes = notes.trim(),
+                mood = mood?.takeIf { it.isNotBlank() },
             )
             if (existingId != null && existingId > 0L) {
                 repository.updateActivity(entity)
-                _snackbarEvents.emit("Activity entry updated")
+                _snackbarEvents.emit("Activity updated")
             } else {
                 repository.insertActivity(entity)
                 if (category == ActivityCategory.OFFLINE_REDIRECT) {
@@ -318,41 +392,52 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
     fun deleteActivity(entity: ActivityEntity) {
         viewModelScope.launch {
             repository.deleteActivity(entity)
-            _snackbarEvents.emit("Activity entry removed")
+            _snackbarEvents.emit("Activity deleted")
         }
     }
 
+    /**
+     * Tracks urges independently from activities.
+     * Resisted/passed urges NEVER insert an ActivityEntity.
+     * If outcome == ACTED, optionally offers a prompt to log the activity separately.
+     */
     fun saveUrge(
         existingId: Long? = null,
         timestampMillis: Long,
         intensity: Int,
         trigger: String,
-        resisted: Boolean,
+        outcome: UrgeOutcome,
         notes: String,
     ) {
         viewModelScope.launch {
+            val isResisted = outcome != UrgeOutcome.ACTED
             val entity = UrgeEntity(
                 id = existingId ?: 0L,
                 timestampMillis = timestampMillis,
-                intensity = intensity.coerceIn(1, 10),
+                intensity = intensity.coerceIn(1, uiState.value.settings.urgeScaleMax),
                 trigger = trigger.ifBlank { "Random Spark" },
-                resisted = resisted,
+                resisted = isResisted,
                 notes = notes.trim(),
+                outcome = outcome.name,
             )
             if (existingId != null && existingId > 0L) {
                 repository.updateUrge(entity)
-                _snackbarEvents.emit("Urge record updated")
+                _snackbarEvents.emit("Urge updated")
             } else {
-                repository.insertUrge(entity)
+                val id = repository.insertUrge(entity)
                 val settings = uiState.value.settings
-                val event = if (resisted) ReactionEvent.URGE_RESISTED else ReactionEvent.STREAK_BROKEN
-                activeReactionState.value = PersonalityEngine.react(
-                    event = event,
-                    intensity = settings.roastIntensity,
-                    discreetMode = settings.discreetMode,
-                    seed = (timestampMillis % 73).toInt(),
-                )
-                _snackbarEvents.emit(if (resisted) "Urge resisted and logged" else "Urge logged")
+                if (isResisted) {
+                    activeReactionState.value = PersonalityEngine.react(
+                        event = ReactionEvent.URGE_RESISTED,
+                        intensity = settings.roastIntensity,
+                        discreetMode = settings.discreetMode,
+                        seed = (timestampMillis % 73).toInt(),
+                    )
+                    _snackbarEvents.emit("Urge ${outcome.label.lowercase()} and logged")
+                } else {
+                    suggestActivityUrgeState.value = entity.copy(id = id)
+                    _snackbarEvents.emit("Urge logged")
+                }
             }
         }
     }
@@ -360,51 +445,64 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
     fun deleteUrge(entity: UrgeEntity) {
         viewModelScope.launch {
             repository.deleteUrge(entity)
-            _snackbarEvents.emit("Urge record removed")
+            _snackbarEvents.emit("Urge deleted")
         }
     }
 
     fun deleteCheckIn(entity: CheckInEntity) {
         viewModelScope.launch {
             repository.deleteCheckIn(entity)
-            _snackbarEvents.emit("Check-in removed")
+            _snackbarEvents.emit("Check-in deleted")
         }
     }
 
-    fun completeUrgeShieldRedirect(challengeTitle: String) {
+    /**
+     * Urge Shield completion logs an independent resisted UrgeEntity — never a fake activity!
+     */
+    fun recordShieldResult(outcome: UrgeOutcome, challengeTitle: String, reflection: String) {
         viewModelScope.launch {
             val now = System.currentTimeMillis()
+            val noteText = buildString {
+                if (challengeTitle.isNotBlank()) append("Redirect: $challengeTitle")
+                if (reflection.isNotBlank()) {
+                    if (isNotEmpty()) append(" · ")
+                    append(reflection.trim())
+                }
+            }
             repository.insertUrge(
                 UrgeEntity(
                     timestampMillis = now,
-                    intensity = 7,
+                    intensity = 7.coerceAtMost(uiState.value.settings.urgeScaleMax),
                     trigger = "Urge Shield",
-                    resisted = true,
-                    notes = "Redirected with: $challengeTitle",
+                    resisted = outcome != UrgeOutcome.ACTED,
+                    notes = noteText,
+                    outcome = outcome.name,
                 )
             )
-            repository.insertActivity(
-                ActivityEntity(
-                    timestampMillis = now,
-                    category = ActivityCategory.OFFLINE_REDIRECT.name,
-                    durationMinutes = 5,
-                    trigger = "Urge Shield",
-                    notes = challengeTitle,
+            if (outcome != UrgeOutcome.ACTED) {
+                repository.incrementOfflineRedirects()
+                activeReactionState.value = PersonalityEngine.react(
+                    event = ReactionEvent.OFFLINE_REDIRECT_DONE,
+                    intensity = uiState.value.settings.roastIntensity,
+                    discreetMode = uiState.value.settings.discreetMode,
+                    seed = challengeTitle.length,
                 )
-            )
-            repository.incrementOfflineRedirects()
-            val settings = uiState.value.settings
-            activeReactionState.value = PersonalityEngine.react(
-                event = ReactionEvent.OFFLINE_REDIRECT_DONE,
-                intensity = settings.roastIntensity,
-                discreetMode = settings.discreetMode,
-                seed = challengeTitle.length,
-            )
-            _snackbarEvents.emit("Line held · Offline redirect logged")
+                _snackbarEvents.emit("Wave passed · Recorded as ${outcome.label.lowercase()}")
+            } else {
+                _snackbarEvents.emit("Recorded honestly in Urge history")
+            }
         }
     }
 
-    fun saveGoal(title: String, type: GoalType, targetValue: Int, periodDays: Int) {
+    fun saveGoal(
+        title: String,
+        type: GoalType,
+        targetValue: Int,
+        periodDays: Int,
+        baselineValue: Int = 0,
+        targetCategory: ActivityCategory? = null,
+        customUnit: String = "sessions",
+    ) {
         viewModelScope.launch {
             repository.insertGoal(
                 GoalEntity(
@@ -414,28 +512,36 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
                     periodDays = periodDays.coerceAtLeast(1),
                     createdAtMillis = System.currentTimeMillis(),
                     isActive = true,
+                    baselineValue = baselineValue.coerceAtLeast(0),
+                    targetCategory = targetCategory?.name,
+                    customUnit = customUnit.ifBlank { "sessions" },
                 )
             )
-            val settings = uiState.value.settings
             activeReactionState.value = PersonalityEngine.react(
                 event = ReactionEvent.GOAL_CREATED,
-                intensity = settings.roastIntensity,
-                discreetMode = settings.discreetMode,
+                intensity = uiState.value.settings.roastIntensity,
+                discreetMode = uiState.value.settings.discreetMode,
             )
-            _snackbarEvents.emit("Goal added")
+            _snackbarEvents.emit("Goal activated")
         }
     }
 
     fun toggleGoalActive(goal: GoalEntity) {
-        viewModelScope.launch {
-            repository.updateGoal(goal.copy(isActive = !goal.isActive))
-        }
+        viewModelScope.launch { repository.updateGoal(goal.copy(isActive = !goal.isActive)) }
     }
 
     fun deleteGoal(goal: GoalEntity) {
         viewModelScope.launch {
             repository.deleteGoal(goal)
             _snackbarEvents.emit("Goal deleted")
+        }
+    }
+
+    fun updateReminderConfig(config: ReminderConfigEntity) {
+        viewModelScope.launch {
+            repository.saveReminderConfig(config)
+            ReminderScheduler.syncSchedule(appContext, config)
+            _snackbarEvents.emit(if (config.enabled) "Local reminders updated" else "Reminders disabled")
         }
     }
 
@@ -446,8 +552,16 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
     fun setRoastIntensity(intensity: RoastIntensity) {
         viewModelScope.launch {
             repository.setRoastIntensity(intensity)
-            _snackbarEvents.emit("Companion tone set to ${intensity.label}")
+            _snackbarEvents.emit("Humour mode: ${intensity.label}")
         }
+    }
+
+    fun setCommentaryFrequency(frequency: CommentaryFrequency) {
+        viewModelScope.launch { repository.setCommentaryFrequency(frequency) }
+    }
+
+    fun setMascotEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setMascotEnabled(enabled) }
     }
 
     fun setSurprisesEnabled(enabled: Boolean) {
@@ -462,28 +576,35 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
         viewModelScope.launch { repository.setDiscreetMode(enabled) }
     }
 
+    fun setBiometricEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setBiometricEnabled(enabled) }
+    }
+
+    fun setUrgeScaleMax(max: Int) {
+        viewModelScope.launch { repository.setUrgeScaleMax(max) }
+    }
+
     fun updatePin(newPin: String?) {
         viewModelScope.launch {
             repository.setPin(newPin)
-            if (newPin.isNullOrBlank()) {
-                isUnlockedState.value = true
-                _snackbarEvents.emit("PIN lock disabled")
-            } else {
-                isUnlockedState.value = true
-                _snackbarEvents.emit("PIN lock enabled")
-            }
+            isUnlockedState.value = true
+            _snackbarEvents.emit(if (newPin.isNullOrBlank()) "PIN lock disabled" else "PIN lock saved")
         }
     }
 
-    suspend fun exportBackupJson(): String = repository.exportBackupJson()
+    suspend fun exportBackupJson(passphrase: String? = null): Result<String> {
+        return runCatching { repository.exportBackupJson(passphrase) }
+    }
 
-    fun importBackupJson(json: String) {
+    fun isEncryptedBackup(rawJson: String): Boolean = repository.isEncryptedBackup(rawJson)
+
+    fun importBackupJson(rawJson: String, passphrase: String? = null) {
         viewModelScope.launch {
-            val result = repository.importBackupJson(json)
+            val result = repository.importBackupJson(rawJson, passphrase)
             result.onSuccess { count ->
-                _snackbarEvents.emit("Restored $count records from backup")
+                _snackbarEvents.emit("Restored $count records safely")
             }.onFailure { err ->
-                _snackbarEvents.emit("Import failed: ${err.message ?: "Invalid JSON"}")
+                _snackbarEvents.emit("Restore failed: ${err.message ?: "Invalid file or passphrase"}")
             }
         }
     }
@@ -491,7 +612,7 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
     fun clearAllData() {
         viewModelScope.launch {
             repository.clearAllRecords()
-            _snackbarEvents.emit("All local ledger records erased")
+            _snackbarEvents.emit("All local records erased")
         }
     }
 
@@ -505,18 +626,29 @@ class LedgerViewModel(private val repository: LedgerRepository) : ViewModel() {
 
     private data class MetaState(
         val settings: LedgerSettings,
+        val reminderConfig: ReminderConfigEntity,
         val unlocked: Boolean,
         val pinError: String?,
         val reaction: PersonalityMessage?,
+    )
+
+    private data class OverlayState(
         val badge: AchievementSpec?,
+        val surprise: Pair<String, MascotExpression>?,
+        val showRoastStage: Boolean,
+        val roastMessage: PersonalityMessage?,
+        val suggestUrge: UrgeEntity?,
     )
 }
 
-class LedgerViewModelFactory(private val repository: LedgerRepository) : ViewModelProvider.Factory {
+class LedgerViewModelFactory(
+    private val appContext: Application,
+    private val repository: LedgerRepository,
+) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (modelClass.isAssignableFrom(LedgerViewModel::class.java)) {
             @Suppress("UNCHECKED_CAST")
-            return LedgerViewModel(repository) as T
+            return LedgerViewModel(appContext, repository) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class")
     }

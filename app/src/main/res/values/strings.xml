@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">Gooner Ledger</string>
     <string name="app_name_discreet">Focus Ledger</string>
+    <string name="app_tagline">A little chaos. A little discipline.</string>
+    <string name="notification_channel_name">Ledger Reminders</string>
+    <string name="notification_channel_desc">Optional, non-shaming reminders and check-in nudges.</string>
 </resources>

@@ -6,6 +6,7 @@ import com.example.data.local.GoalEntity
 import com.example.data.local.UrgeEntity
 import com.example.data.model.ActivityCategory
 import com.example.data.model.GoalType
+import com.example.data.model.UrgeOutcome
 import kotlin.math.max
 
 data class DayBucket(
@@ -14,6 +15,8 @@ data class DayBucket(
     val sessionCount: Int,
     val resistedUrgeCount: Int,
     val actedUrgeCount: Int,
+    val avgUrgeIntensity: Float,
+    val checkInCount: Int,
 )
 
 data class WeekBucket(
@@ -38,12 +41,20 @@ data class StreakRun(
 
 data class GoalProgressItem(
     val goal: GoalEntity,
+    val goalType: GoalType,
     val currentValue: Int,
     val targetValue: Int,
     val progressFraction: Float,
     val isExceeded: Boolean,
     val isCompleted: Boolean,
     val statusText: String,
+    val comparisonLabel: String,
+)
+
+data class LedgerObservation(
+    val title: String,
+    val observedFact: String,
+    val possibleContext: String,
 )
 
 data class LedgerStats(
@@ -59,19 +70,26 @@ data class LedgerStats(
     val weeklyBuckets: List<DayBucket>,
     val monthlyBuckets: List<WeekBucket>,
     val frequencyTrend14Days: List<DayBucket>,
+    val trend30Days: List<DayBucket>,
     val triggerBreakdown: List<TriggerStat>,
     val totalActivities: Int,
     val totalSessionsExcludingRedirects: Int,
+    val totalUrges: Int,
     val totalResistedUrges: Int,
     val totalActedUrges: Int,
     val resistanceRatePercent: Int?,
+    val prevWeekResistanceRatePercent: Int?,
     val peakHourLabel: String?,
     val todaySessionCount: Int,
     val weekSessionCount: Int,
+    val prevWeekSessionCount: Int,
     val totalCheckIns: Int,
     val checkedInToday: Boolean,
     val goalProgress: List<GoalProgressItem>,
+    val primaryGoal: GoalProgressItem?,
     val hasComebackArc: Boolean,
+    val observations: List<LedgerObservation>,
+    val longestConsistentDays: Int,
 )
 
 object AnalyticsEngine {
@@ -83,7 +101,14 @@ object AnalyticsEngine {
         checkIns: List<CheckInEntity>,
         goals: List<GoalEntity>,
         todayEpoch: Long = DateUtils.todayEpochDay(),
+        categoryFilter: ActivityCategory? = null,
     ): LedgerStats {
+        val filteredActivities = if (categoryFilter == null) {
+            activities
+        } else {
+            activities.filter { it.category == categoryFilter.name }
+        }
+
         val hasAnyData = activities.isNotEmpty() || urges.isNotEmpty() || checkIns.isNotEmpty()
 
         val trackedDaysSet = buildSet {
@@ -96,11 +121,14 @@ object AnalyticsEngine {
         val latestAnyDay = trackedDaysSet.maxOrNull()
         val daysSinceLastAnyLog = latestAnyDay?.let { (todayEpoch - it).toInt().coerceAtLeast(0) }
 
+        val nonRedirectActivities = filteredActivities.filter { it.category != ActivityCategory.OFFLINE_REDIRECT.name }
+        val allNonRedirectActivities = activities.filter { it.category != ActivityCategory.OFFLINE_REDIRECT.name }
+
+        // Only actual qualifying activity entries (never resisted/passed urges!) mark an occurrence
         val setbackDays = buildSet {
-            activities
-                .filter { it.category != ActivityCategory.OFFLINE_REDIRECT.name }
+            allNonRedirectActivities.forEach { add(DateUtils.epochDayFromMillis(it.timestampMillis)) }
+            urges.filter { it.outcome == UrgeOutcome.ACTED.name || (!it.resisted && it.outcome.isBlank()) }
                 .forEach { add(DateUtils.epochDayFromMillis(it.timestampMillis)) }
-            urges.filter { !it.resisted }.forEach { add(DateUtils.epochDayFromMillis(it.timestampMillis)) }
             checkIns.filter { it.actedOnUrge }.forEach { add(it.dateEpochDay) }
         }.sorted()
 
@@ -128,15 +156,11 @@ object AnalyticsEngine {
                 val firstSetback = setbackDays.first()
                 if (firstSetback > earliestTrackedDay) {
                     val preLen = (firstSetback - earliestTrackedDay).toInt()
-                    if (preLen > 0) {
-                        runs += StreakRun(preLen, earliestTrackedDay, firstSetback - 1, false)
-                    }
+                    if (preLen > 0) runs += StreakRun(preLen, earliestTrackedDay, firstSetback - 1, false)
                 }
                 for (i in 0 until setbackDays.size - 1) {
                     val gap = (setbackDays[i + 1] - setbackDays[i] - 1).toInt()
-                    if (gap > 0) {
-                        runs += StreakRun(gap, setbackDays[i] + 1, setbackDays[i + 1] - 1, false)
-                    }
+                    if (gap > 0) runs += StreakRun(gap, setbackDays[i] + 1, setbackDays[i + 1] - 1, false)
                 }
                 if (currentStreakDays > 0 && lastSetbackDay != null) {
                     runs += StreakRun(currentStreakDays, lastSetbackDay + 1, todayEpoch, true)
@@ -149,38 +173,40 @@ object AnalyticsEngine {
         val nextMilestoneDays = milestones.firstOrNull { it > currentStreakDays } ?: ((currentStreakDays / 30 + 1) * 30)
         val prevMilestone = milestones.lastOrNull { it <= currentStreakDays } ?: 0
         val span = (nextMilestoneDays - prevMilestone).coerceAtLeast(1)
-        val milestoneProgressFraction = if (!hasAnyData) {
-            0f
-        } else {
-            ((currentStreakDays - prevMilestone).toFloat() / span.toFloat()).coerceIn(0f, 1f)
-        }
+        val milestoneProgressFraction = if (!hasAnyData) 0f else ((currentStreakDays - prevMilestone).toFloat() / span.toFloat()).coerceIn(0f, 1f)
 
-        val nonRedirectActivities = activities.filter { it.category != ActivityCategory.OFFLINE_REDIRECT.name }
         val activityByDay = nonRedirectActivities.groupBy { DateUtils.epochDayFromMillis(it.timestampMillis) }
+        val allActivityByDay = allNonRedirectActivities.groupBy { DateUtils.epochDayFromMillis(it.timestampMillis) }
         val urgesByDay = urges.groupBy { DateUtils.epochDayFromMillis(it.timestampMillis) }
+        val checkInsByDay = checkIns.groupBy { it.dateEpochDay }
+
+        fun makeDayBucket(day: Long, label: String): DayBucket {
+            val dayUrges = urgesByDay[day].orEmpty()
+            val avgInt = if (dayUrges.isNotEmpty()) dayUrges.map { it.intensity }.average().toFloat() else 0f
+            return DayBucket(
+                epochDay = day,
+                shortLabel = label,
+                sessionCount = activityByDay[day]?.size ?: 0,
+                resistedUrgeCount = dayUrges.count { it.resisted || it.outcome != UrgeOutcome.ACTED.name },
+                actedUrgeCount = dayUrges.count { it.outcome == UrgeOutcome.ACTED.name || !it.resisted },
+                avgUrgeIntensity = avgInt,
+                checkInCount = checkInsByDay[day]?.size ?: 0,
+            )
+        }
 
         val weeklyBuckets = (6 downTo 0).map { offset ->
             val day = todayEpoch - offset
-            val dayUrges = urgesByDay[day].orEmpty()
-            DayBucket(
-                epochDay = day,
-                shortLabel = DateUtils.shortDayLabel(day),
-                sessionCount = activityByDay[day]?.size ?: 0,
-                resistedUrgeCount = dayUrges.count { it.resisted },
-                actedUrgeCount = dayUrges.count { !it.resisted },
-            )
+            makeDayBucket(day, DateUtils.shortDayLabel(day))
         }
 
         val frequencyTrend14Days = (13 downTo 0).map { offset ->
             val day = todayEpoch - offset
-            val dayUrges = urgesByDay[day].orEmpty()
-            DayBucket(
-                epochDay = day,
-                shortLabel = DateUtils.monthDayLabel(day),
-                sessionCount = activityByDay[day]?.size ?: 0,
-                resistedUrgeCount = dayUrges.count { it.resisted },
-                actedUrgeCount = dayUrges.count { !it.resisted },
-            )
+            makeDayBucket(day, DateUtils.monthDayLabel(day))
+        }
+
+        val trend30Days = (29 downTo 0).map { offset ->
+            val day = todayEpoch - offset
+            makeDayBucket(day, DateUtils.monthDayLabel(day))
         }
 
         val monthlyBuckets = (3 downTo 0).map { weekBack ->
@@ -192,7 +218,7 @@ object AnalyticsEngine {
             for (d in startDay..endDay) {
                 sessions += activityByDay[d]?.size ?: 0
                 val u = urgesByDay[d].orEmpty()
-                resisted += u.count { it.resisted }
+                resisted += u.count { it.resisted || it.outcome != UrgeOutcome.ACTED.name }
                 totalUrgesInWeek += u.size
             }
             val label = if (weekBack == 0) "This wk" else "${weekBack}w ago"
@@ -200,12 +226,13 @@ object AnalyticsEngine {
         }
 
         val triggerCounts = mutableMapOf<String, Int>()
-        activities.forEach { act ->
-            val trig = act.trigger?.takeIf { it.isNotBlank() }
-            if (trig != null) triggerCounts[trig] = (triggerCounts[trig] ?: 0) + 1
+        filteredActivities.forEach { act ->
+            act.trigger?.takeIf { it.isNotBlank() }?.let { trig ->
+                triggerCounts[trig] = (triggerCounts[trig] ?: 0) + 1
+            }
         }
         urges.forEach { urge ->
-            if (urge.trigger.isNotBlank()) {
+            if (urge.trigger.isNotBlank() && urge.trigger != "Urge Shield") {
                 triggerCounts[urge.trigger] = (triggerCounts[urge.trigger] ?: 0) + 1
             }
         }
@@ -219,15 +246,23 @@ object AnalyticsEngine {
             .sortedByDescending { it.value }
             .map { TriggerStat(it.key, it.value, it.value.toFloat() / totalTriggerMentions.toFloat()) }
 
-        val resistedCount = urges.count { it.resisted } + checkIns.count { !it.actedOnUrge && it.urgeIntensity >= 4 }
-        val actedCount = urges.count { !it.resisted } + checkIns.count { it.actedOnUrge }
-        val resistanceDenom = resistedCount + actedCount
-        val resistanceRatePercent = if (resistanceDenom > 0) {
-            ((resistedCount.toFloat() / resistanceDenom.toFloat()) * 100f).toInt().coerceIn(0, 100)
+        val resistedUrges = urges.count { it.resisted || it.outcome != UrgeOutcome.ACTED.name }
+        val actedUrges = urges.count { it.outcome == UrgeOutcome.ACTED.name || !it.resisted }
+        val resistanceRatePercent = if (urges.isNotEmpty()) {
+            ((resistedUrges.toFloat() / urges.size.toFloat()) * 100f).toInt().coerceIn(0, 100)
+        } else null
+
+        val prevWeekUrges = urges.filter {
+            val d = DateUtils.epochDayFromMillis(it.timestampMillis)
+            d in (todayEpoch - 13)..(todayEpoch - 7)
+        }
+        val prevWeekResistanceRatePercent = if (prevWeekUrges.isNotEmpty()) {
+            val r = prevWeekUrges.count { it.resisted || it.outcome != UrgeOutcome.ACTED.name }
+            ((r.toFloat() / prevWeekUrges.size.toFloat()) * 100f).toInt().coerceIn(0, 100)
         } else null
 
         val allTimestamps = nonRedirectActivities.map { it.timestampMillis } + urges.map { it.timestampMillis }
-        val peakHourLabel = if (allTimestamps.isNotEmpty()) {
+        val peakHourLabel = if (allTimestamps.size >= 2) {
             val peakHour = allTimestamps.groupingBy { DateUtils.hourOfMillis(it) }.eachCount().maxByOrNull { it.value }?.key
             peakHour?.let { hr ->
                 val next = (hr + 1) % 24
@@ -235,75 +270,158 @@ object AnalyticsEngine {
             }
         } else null
 
-        val todaySessionCount = activityByDay[todayEpoch]?.size ?: 0
-        val weekSessionCount = (0..6).sumOf { offset -> activityByDay[todayEpoch - offset]?.size ?: 0 }
+        val todaySessionCount = allActivityByDay[todayEpoch]?.size ?: 0
+        val weekSessionCount = (0..6).sumOf { offset -> allActivityByDay[todayEpoch - offset]?.size ?: 0 }
+        val prevWeekSessionCount = (7..13).sumOf { offset -> allActivityByDay[todayEpoch - offset]?.size ?: 0 }
         val checkedInToday = checkIns.any { it.dateEpochDay == todayEpoch }
 
-        val hasComebackArc = if (lastSetbackDay != null) {
-            urges.any { it.resisted && DateUtils.epochDayFromMillis(it.timestampMillis) > lastSetbackDay } ||
-                checkIns.any { !it.actedOnUrge && it.dateEpochDay > lastSetbackDay }
-        } else false
+        val hasComebackArc = (lastSetbackDay != null && (
+            urges.any { (it.resisted || it.outcome != UrgeOutcome.ACTED.name) && DateUtils.epochDayFromMillis(it.timestampMillis) > lastSetbackDay } ||
+                checkIns.any { it.dateEpochDay > lastSetbackDay }
+            )) || (sortedRuns.size >= 2 && totalTrackedDays >= 2)
 
         val goalProgress = goals.filter { it.isActive }.map { goal ->
             val type = GoalType.entries.firstOrNull { it.name == goal.type } ?: GoalType.ABSTINENCE_STREAK
             val target = goal.targetValue.coerceAtLeast(1)
+            val scopedActivities = if (goal.targetCategory != null) {
+                allNonRedirectActivities.filter { it.category == goal.targetCategory }
+            } else {
+                allNonRedirectActivities
+            }
+            val scopedByDay = scopedActivities.groupBy { DateUtils.epochDayFromMillis(it.timestampMillis) }
             when (type) {
                 GoalType.ABSTINENCE_STREAK -> {
-                    val frac = (currentStreakDays.toFloat() / target.toFloat()).coerceIn(0f, 1f)
-                    val done = currentStreakDays >= target
+                    val lastScopedDay = scopedActivities.maxOfOrNull { DateUtils.epochDayFromMillis(it.timestampMillis) }
+                    val cleanDays = when {
+                        lastScopedDay != null -> (todayEpoch - lastScopedDay).toInt().coerceAtLeast(0)
+                        hasAnyData -> currentStreakDays
+                        else -> 0
+                    }
+                    val frac = (cleanDays.toFloat() / target.toFloat()).coerceIn(0f, 1f)
                     GoalProgressItem(
                         goal = goal,
-                        currentValue = currentStreakDays,
+                        goalType = type,
+                        currentValue = cleanDays,
                         targetValue = target,
                         progressFraction = frac,
                         isExceeded = false,
-                        isCompleted = done,
-                        statusText = "$currentStreakDays / $target clean days",
+                        isCompleted = cleanDays >= target,
+                        statusText = "$cleanDays / $target clean days",
+                        comparisonLabel = "Personal best: ${max(cleanDays, personalRecordDays)}d",
                     )
                 }
                 GoalType.DAILY_LIMIT -> {
-                    val frac = (todaySessionCount.toFloat() / target.toFloat()).coerceIn(0f, 1f)
-                    val exceeded = todaySessionCount > target
+                    val countToday = scopedByDay[todayEpoch]?.size ?: 0
+                    val exceeded = countToday > target
                     GoalProgressItem(
                         goal = goal,
-                        currentValue = todaySessionCount,
+                        goalType = type,
+                        currentValue = countToday,
                         targetValue = target,
-                        progressFraction = frac,
+                        progressFraction = (countToday.toFloat() / target.toFloat()).coerceIn(0f, 1f),
                         isExceeded = exceeded,
                         isCompleted = !exceeded,
-                        statusText = "$todaySessionCount / $target today",
+                        statusText = "$countToday / $target ${goal.customUnit} today",
+                        comparisonLabel = if (exceeded) "Over daily cap" else "${(target - countToday).coerceAtLeast(0)} left today",
                     )
                 }
                 GoalType.WEEKLY_LIMIT -> {
-                    val frac = (weekSessionCount.toFloat() / target.toFloat()).coerceIn(0f, 1f)
-                    val exceeded = weekSessionCount > target
+                    val countWk = (0..6).sumOf { offset -> scopedByDay[todayEpoch - offset]?.size ?: 0 }
+                    val exceeded = countWk > target
+                    val baselineText = if (goal.baselineValue > 0) {
+                        "vs ${goal.baselineValue}/wk baseline"
+                    } else {
+                        "Last week: $prevWeekSessionCount"
+                    }
                     GoalProgressItem(
                         goal = goal,
-                        currentValue = weekSessionCount,
+                        goalType = type,
+                        currentValue = countWk,
                         targetValue = target,
-                        progressFraction = frac,
+                        progressFraction = (countWk.toFloat() / target.toFloat()).coerceIn(0f, 1f),
                         isExceeded = exceeded,
                         isCompleted = !exceeded,
-                        statusText = "$weekSessionCount / $target this week",
+                        statusText = "$countWk / $target this week",
+                        comparisonLabel = baselineText,
                     )
                 }
                 GoalType.CUSTOM_TARGET -> {
                     val windowStart = todayEpoch - (goal.periodDays.coerceAtLeast(1) - 1)
                     val resistedWindow = urges.count {
-                        it.resisted && DateUtils.epochDayFromMillis(it.timestampMillis) >= windowStart
+                        (it.resisted || it.outcome != UrgeOutcome.ACTED.name) &&
+                            DateUtils.epochDayFromMillis(it.timestampMillis) >= windowStart
                     }
-                    val frac = (resistedWindow.toFloat() / target.toFloat()).coerceIn(0f, 1f)
-                    val done = resistedWindow >= target
                     GoalProgressItem(
                         goal = goal,
+                        goalType = type,
                         currentValue = resistedWindow,
                         targetValue = target,
-                        progressFraction = frac,
+                        progressFraction = (resistedWindow.toFloat() / target.toFloat()).coerceIn(0f, 1f),
                         isExceeded = false,
-                        isCompleted = done,
-                        statusText = "$resistedWindow / $target resisted",
+                        isCompleted = resistedWindow >= target,
+                        statusText = "$resistedWindow / $target ${goal.customUnit}",
+                        comparisonLabel = "${goal.periodDays}-day window",
                     )
                 }
+            }
+        }
+
+        // Longest consistent tracking run across active goals
+        val sortedDays = trackedDaysSet.sorted()
+        var bestConsistent = 0
+        var runLen = 0
+        var prevD: Long? = null
+        sortedDays.forEach { d ->
+            if (prevD != null && d == prevD!! + 1L) runLen += 1 else runLen = 1
+            if (runLen > bestConsistent) bestConsistent = runLen
+            prevD = d
+        }
+
+        // Data-grounded observations (only when real evidence exists)
+        val observations = buildList {
+            val recentUrges = urges.filter { DateUtils.epochDayFromMillis(it.timestampMillis) >= todayEpoch - 6 }
+            if (recentUrges.size >= 2) {
+                val eveningCount = recentUrges.count { DateUtils.hourOfMillis(it.timestampMillis) >= 18 || DateUtils.hourOfMillis(it.timestampMillis) < 4 }
+                if (eveningCount > recentUrges.size / 2) {
+                    add(
+                        LedgerObservation(
+                            title = "Evening surge pattern",
+                            observedFact = "$eveningCount of ${recentUrges.size} urges logged this week occurred between 6 PM and 4 AM.",
+                            possibleContext = "Late fatigue or unscheduled scrolling often lowers friction during evening hours.",
+                        )
+                    )
+                }
+            }
+            if (resistanceRatePercent != null && prevWeekResistanceRatePercent != null && urges.size >= 3) {
+                val diff = resistanceRatePercent - prevWeekResistanceRatePercent
+                if (diff > 0) {
+                    add(
+                        LedgerObservation(
+                            title = "Stronger urge defense",
+                            observedFact = "Your logged urge resistance rose +$diff% compared with last week ($resistanceRatePercent% vs $prevWeekResistanceRatePercent%).",
+                            possibleContext = "Consistent pausing or Urge Shield redirects may be compounding over time.",
+                        )
+                    )
+                }
+            }
+            val topTrigger = triggerBreakdown.firstOrNull()
+            if (topTrigger != null && topTrigger.count >= 2) {
+                add(
+                    LedgerObservation(
+                        title = "Most frequent trigger: ${topTrigger.name}",
+                        observedFact = "${topTrigger.name} appeared ${topTrigger.count} times (${(topTrigger.fraction * 100).toInt()}% of tagged records).",
+                        possibleContext = "Noticing a recurring cue lets you prepare a simple offline distraction ahead of time.",
+                    )
+                )
+            }
+            if (weekSessionCount < prevWeekSessionCount && prevWeekSessionCount > 0) {
+                add(
+                    LedgerObservation(
+                        title = "Lower weekly frequency",
+                        observedFact = "Logged $weekSessionCount session(s) in the last 7 days versus $prevWeekSessionCount the week prior.",
+                        possibleContext = "Even gradual reductions reflect meaningful shifts in routine.",
+                    )
+                )
             }
         }
 
@@ -320,19 +438,26 @@ object AnalyticsEngine {
             weeklyBuckets = weeklyBuckets,
             monthlyBuckets = monthlyBuckets,
             frequencyTrend14Days = frequencyTrend14Days,
+            trend30Days = trend30Days,
             triggerBreakdown = triggerBreakdown,
             totalActivities = activities.size,
-            totalSessionsExcludingRedirects = nonRedirectActivities.size,
-            totalResistedUrges = urges.count { it.resisted },
-            totalActedUrges = urges.count { !it.resisted },
+            totalSessionsExcludingRedirects = allNonRedirectActivities.size,
+            totalUrges = urges.size,
+            totalResistedUrges = resistedUrges,
+            totalActedUrges = actedUrges,
             resistanceRatePercent = resistanceRatePercent,
+            prevWeekResistanceRatePercent = prevWeekResistanceRatePercent,
             peakHourLabel = peakHourLabel,
             todaySessionCount = todaySessionCount,
             weekSessionCount = weekSessionCount,
+            prevWeekSessionCount = prevWeekSessionCount,
             totalCheckIns = checkIns.size,
             checkedInToday = checkedInToday,
             goalProgress = goalProgress,
+            primaryGoal = goalProgress.firstOrNull(),
             hasComebackArc = hasComebackArc,
+            observations = observations,
+            longestConsistentDays = bestConsistent,
         )
     }
 }

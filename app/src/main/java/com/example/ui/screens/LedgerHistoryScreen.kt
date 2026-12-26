@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,19 +33,15 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,11 +63,15 @@ import com.example.data.local.GoalEntity
 import com.example.data.local.UrgeEntity
 import com.example.data.model.ActivityCategory
 import com.example.data.model.GoalType
+import com.example.data.model.UrgeOutcome
 import com.example.domain.DateUtils
 import com.example.ui.LedgerUiState
+import com.example.ui.components.AltAsymmetricShape
+import com.example.ui.components.AsymmetricCardShape
 import com.example.ui.components.EditorialSectionHeader
 import com.example.ui.components.ExpressiveEmptyState
 import com.example.ui.components.GlassPanel
+import com.example.ui.components.MascotExpression
 import com.example.ui.components.SurpriseWhisperBanner
 import com.example.ui.theme.LocalLedgerColors
 import java.util.Calendar
@@ -92,6 +94,7 @@ private sealed class TimelineItem(val timestamp: Long, val key: String) {
     class CheckIn(val entity: CheckInEntity) : TimelineItem(entity.timestampMillis, "ci_${entity.id}")
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LedgerHistoryScreen(
     state: LedgerUiState,
@@ -103,7 +106,7 @@ fun LedgerHistoryScreen(
     onEditUrge: (UrgeEntity) -> Unit,
     onDeleteUrge: (UrgeEntity) -> Unit,
     onDeleteCheckIn: (CheckInEntity) -> Unit,
-    onSaveGoal: (String, GoalType, Int, Int) -> Unit,
+    onSaveGoal: (String, GoalType, Int, Int, Int, ActivityCategory?, String) -> Unit,
     onToggleGoal: (GoalEntity) -> Unit,
     onDeleteGoal: (GoalEntity) -> Unit,
     onOpenLogActivity: () -> Unit,
@@ -121,9 +124,9 @@ fun LedgerHistoryScreen(
     var selectedEpochDay by remember { mutableStateOf<Long?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(RecordFilter.ALL) }
-    val revealedNoteKeys = remember { mutableStateOf(setOf<String>()) }
+    var revealedNoteKeys by remember { mutableStateOf(setOf<String>()) }
 
-    val ledgerColors = LocalLedgerColors.current
+    val colors = LocalLedgerColors.current
 
     val timelineItems = remember(state.activities, state.urges, state.checkIns, filter, selectedEpochDay, searchQuery) {
         val list = mutableListOf<TimelineItem>()
@@ -142,8 +145,10 @@ fun LedgerHistoryScreen(
             val queryMatch = query.isBlank() || when (item) {
                 is TimelineItem.Activity -> item.entity.category.lowercase().contains(query) ||
                     (item.entity.trigger?.lowercase()?.contains(query) == true) ||
+                    (item.entity.mood?.lowercase()?.contains(query) == true) ||
                     item.entity.notes.lowercase().contains(query)
                 is TimelineItem.Urge -> item.entity.trigger.lowercase().contains(query) ||
+                    item.entity.outcome.lowercase().contains(query) ||
                     item.entity.notes.lowercase().contains(query)
                 is TimelineItem.CheckIn -> item.entity.mood.lowercase().contains(query) ||
                     item.entity.triggersCsv.lowercase().contains(query) ||
@@ -153,29 +158,30 @@ fun LedgerHistoryScreen(
         }.sortedByDescending { it.timestamp }
     }
 
-    val cleanDaySet = remember(state.urges, state.checkIns, state.activities) {
+    // Distinct indicator dot sets keep records visually separate
+    val resistedDaySet = remember(state.urges, state.activities) {
         buildSet {
-            state.urges.filter { it.resisted }.forEach { add(DateUtils.epochDayFromMillis(it.timestampMillis)) }
-            state.checkIns.filter { !it.actedOnUrge }.forEach { add(it.dateEpochDay) }
-            state.activities.filter { it.category == ActivityCategory.OFFLINE_REDIRECT.name }.forEach {
-                add(DateUtils.epochDayFromMillis(it.timestampMillis))
-            }
+            state.urges.filter { it.resisted || it.outcome != UrgeOutcome.ACTED.name }
+                .forEach { add(DateUtils.epochDayFromMillis(it.timestampMillis)) }
+            state.activities.filter { it.category == ActivityCategory.OFFLINE_REDIRECT.name }
+                .forEach { add(DateUtils.epochDayFromMillis(it.timestampMillis)) }
         }
     }
 
-    val setbackDaySet = remember(state.urges, state.checkIns, state.activities) {
+    val activityDaySet = remember(state.activities) {
         buildSet {
-            state.activities.filter { it.category != ActivityCategory.OFFLINE_REDIRECT.name }.forEach {
-                add(DateUtils.epochDayFromMillis(it.timestampMillis))
-            }
-            state.urges.filter { !it.resisted }.forEach { add(DateUtils.epochDayFromMillis(it.timestampMillis)) }
-            state.checkIns.filter { it.actedOnUrge }.forEach { add(it.dateEpochDay) }
+            state.activities.filter { it.category != ActivityCategory.OFFLINE_REDIRECT.name }
+                .forEach { add(DateUtils.epochDayFromMillis(it.timestampMillis)) }
         }
+    }
+
+    val checkInDaySet = remember(state.checkIns) {
+        state.checkIns.map { it.dateEpochDay }.toSet()
     }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 110.dp),
+        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
         item {
@@ -184,7 +190,7 @@ fun LedgerHistoryScreen(
                     Text(
                         text = "LEDGER // ARCHIVE",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = colors.amberAccent,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
@@ -211,6 +217,8 @@ fun LedgerHistoryScreen(
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     SurpriseWhisperBanner(
                         message = state.surpriseMessage,
+                        expression = state.surpriseExpression,
+                        mascotEnabled = state.settings.mascotEnabled,
                         reducedMotion = state.settings.reducedMotion,
                         onDismiss = onDismissSurprise,
                         modifier = Modifier.widthIn(max = 640.dp),
@@ -220,11 +228,10 @@ fun LedgerHistoryScreen(
         }
 
         if (activeTab == LedgerTab.HISTORY) {
-            // Interactive Monthly Calendar
             item {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     GlassPanel(
-                        shape = RoundedCornerShape(26.dp),
+                        shape = AsymmetricCardShape,
                         strong = true,
                         modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
                     ) {
@@ -280,23 +287,22 @@ fun LedgerHistoryScreen(
 
                             val daysInMonth = DateUtils.daysInMonth(calYear, calMonth)
                             val offset = DateUtils.firstDayOfWeekOffset(calYear, calMonth)
-                            val totalCells = offset + daysInMonth
-                            val rows = (totalCells + 6) / 7
+                            val rows = (offset + daysInMonth + 6) / 7
                             val todayEpoch = DateUtils.todayEpochDay()
 
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 for (r in 0 until rows) {
                                     Row(modifier = Modifier.fillMaxWidth()) {
                                         for (c in 0 until 7) {
-                                            val cellIndex = r * 7 + c
-                                            val dayNum = cellIndex - offset + 1
+                                            val dayNum = r * 7 + c - offset + 1
                                             if (dayNum < 1 || dayNum > daysInMonth) {
                                                 Spacer(modifier = Modifier.weight(1f).height(48.dp))
                                             } else {
                                                 val epoch = DateUtils.epochDayForDate(calYear, calMonth, dayNum)
                                                 val isSelected = selectedEpochDay == epoch
-                                                val hasSetback = epoch in setbackDaySet
-                                                val hasClean = epoch in cleanDaySet
+                                                val hasResisted = epoch in resistedDaySet
+                                                val hasActivity = epoch in activityDaySet
+                                                val hasCheckIn = epoch in checkInDaySet
                                                 val isToday = epoch == todayEpoch
 
                                                 Box(
@@ -306,7 +312,7 @@ fun LedgerHistoryScreen(
                                                         .clip(RoundedCornerShape(14.dp))
                                                         .background(
                                                             when {
-                                                                isSelected -> MaterialTheme.colorScheme.primaryContainer
+                                                                isSelected -> colors.amberContainer
                                                                 isToday -> MaterialTheme.colorScheme.surfaceContainerHigh
                                                                 else -> Color.Transparent
                                                             }
@@ -324,20 +330,28 @@ fun LedgerHistoryScreen(
                                                         )
                                                         Spacer(modifier = Modifier.height(2.dp))
                                                         Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                                                            if (hasClean) {
+                                                            if (hasResisted) {
                                                                 Box(
                                                                     modifier = Modifier
                                                                         .size(5.dp)
                                                                         .clip(CircleShape)
-                                                                        .background(ledgerColors.sageAccent)
+                                                                        .background(colors.limeAccent)
                                                                 )
                                                             }
-                                                            if (hasSetback) {
+                                                            if (hasActivity) {
                                                                 Box(
                                                                     modifier = Modifier
                                                                         .size(5.dp)
                                                                         .clip(CircleShape)
-                                                                        .background(MaterialTheme.colorScheme.primary)
+                                                                        .background(colors.coralAccent)
+                                                                )
+                                                            }
+                                                            if (hasCheckIn) {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .size(5.dp)
+                                                                        .clip(CircleShape)
+                                                                        .background(colors.lavenderAccent)
                                                                 )
                                                             }
                                                         }
@@ -347,6 +361,17 @@ fun LedgerHistoryScreen(
                                         }
                                     }
                                 }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                LegendDot(color = colors.limeAccent, label = "Resisted/Redirect")
+                                LegendDot(color = colors.coralAccent, label = "Activity")
+                                LegendDot(color = colors.lavenderAccent, label = "Check-In")
                             }
 
                             if (selectedEpochDay != null) {
@@ -359,7 +384,7 @@ fun LedgerHistoryScreen(
                                     Text(
                                         text = "Filtering: ${DateUtils.fullDateLabel(selectedEpochDay!!)}",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        color = colors.amberAccent,
                                     )
                                     TextButton(onClick = { selectedEpochDay = null }) {
                                         Text("Clear")
@@ -371,7 +396,6 @@ fun LedgerHistoryScreen(
                 }
             }
 
-            // Search & Filter
             item {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(
@@ -384,11 +408,12 @@ fun LedgerHistoryScreen(
                             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                             placeholder = { Text("Search triggers, moods, or notes...") },
                             singleLine = true,
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(22.dp),
                             modifier = Modifier.fillMaxWidth().testTag("history_search_input"),
                         )
-                        Row(
+                        FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             RecordFilter.entries.forEach { f ->
@@ -411,8 +436,11 @@ fun LedgerHistoryScreen(
                             subtitle = if (selectedEpochDay != null || searchQuery.isNotBlank()) {
                                 "Try clearing your date or keyword filter."
                             } else {
-                                "Every logged session, urge, and daily check-in appears here for editing or review."
+                                "Every logged activity, urge, and daily check-in stays separated here for honest review."
                             },
+                            mascotEnabled = state.settings.mascotEnabled,
+                            reducedMotion = state.settings.reducedMotion,
+                            expression = MascotExpression.CURIOUS,
                             actionLabel = if (selectedEpochDay == null && searchQuery.isBlank()) "Log Activity" else null,
                             onAction = onOpenLogActivity,
                             modifier = Modifier.widthIn(max = 640.dp),
@@ -425,12 +453,13 @@ fun LedgerHistoryScreen(
                         TimelineRecordCard(
                             item = item,
                             discreetMode = state.settings.discreetMode,
-                            noteRevealed = item.key in revealedNoteKeys.value,
+                            urgeScaleMax = state.settings.urgeScaleMax,
+                            noteRevealed = item.key in revealedNoteKeys,
                             onToggleNoteReveal = {
-                                revealedNoteKeys.value = if (item.key in revealedNoteKeys.value) {
-                                    revealedNoteKeys.value - item.key
+                                revealedNoteKeys = if (item.key in revealedNoteKeys) {
+                                    revealedNoteKeys - item.key
                                 } else {
-                                    revealedNoteKeys.value + item.key
+                                    revealedNoteKeys + item.key
                                 }
                             },
                             onEditActivity = onEditActivity,
@@ -454,10 +483,11 @@ fun LedgerHistoryScreen(
                         EditorialSectionHeader(
                             index = "01",
                             title = "Personal Boundaries",
+                            accentColor = colors.limeAccent,
                             trailing = {
                                 Button(
                                     onClick = { showCreateGoalSheet = true },
-                                    shape = RoundedCornerShape(50),
+                                    shape = RoundedCornerShape(16.dp),
                                     modifier = Modifier.testTag("add_goal_button"),
                                 ) {
                                     Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -470,7 +500,10 @@ fun LedgerHistoryScreen(
                         if (state.goals.isEmpty()) {
                             ExpressiveEmptyState(
                                 title = "No boundaries defined yet",
-                                subtitle = "Create a daily limit, weekly budget, abstinence streak, or resistance target.",
+                                subtitle = "Create a weekly reduction target, daily limit, abstinence goal, or custom resistance goal.",
+                                mascotEnabled = state.settings.mascotEnabled,
+                                reducedMotion = state.settings.reducedMotion,
+                                expression = MascotExpression.UNIMPRESSED,
                                 actionLabel = "Create First Goal",
                                 onAction = { showCreateGoalSheet = true },
                             )
@@ -482,13 +515,13 @@ fun LedgerHistoryScreen(
             if (state.goals.isNotEmpty()) {
                 items(state.goals, key = { it.id }) { goal ->
                     val progress = state.stats.goalProgress.firstOrNull { it.goal.id == goal.id }
-                    val goalType = GoalType.entries.firstOrNull { it.name == goal.type } ?: GoalType.ABSTINENCE_STREAK
+                    val goalType = GoalType.entries.firstOrNull { it.name == goal.type } ?: GoalType.WEEKLY_LIMIT
 
                     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Surface(
-                            shape = RoundedCornerShape(24.dp),
+                            shape = AsymmetricCardShape,
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            border = BorderStroke(1.dp, ledgerColors.inkLine),
+                            border = BorderStroke(1.dp, colors.inkLine),
                             modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
                         ) {
                             Column(modifier = Modifier.padding(18.dp)) {
@@ -501,9 +534,16 @@ fun LedgerHistoryScreen(
                                         Text(
                                             text = goalType.label.uppercase(),
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
+                                            color = colors.limeAccent,
                                         )
                                         Text(goal.title, style = MaterialTheme.typography.titleLarge)
+                                        if (goal.baselineValue > 0 && goalType == GoalType.WEEKLY_LIMIT) {
+                                            Text(
+                                                text = "Baseline: ${goal.baselineValue}/week → Target: ${goal.targetValue}/week",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                     Row {
                                         IconButton(onClick = { onToggleGoal(goal) }) {
@@ -523,23 +563,30 @@ fun LedgerHistoryScreen(
                                 if (progress != null) {
                                     Spacer(modifier = Modifier.height(10.dp))
                                     LinearProgressIndicator(
-                                        progress = { progress.progressFraction },
+                                        progress = { progress.progressFraction.coerceIn(0f, 1f) },
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(9.dp)
-                                            .clip(RoundedCornerShape(50)),
-                                        color = if (progress.isExceeded) MaterialTheme.colorScheme.error else ledgerColors.sageAccent,
+                                            .height(10.dp)
+                                            .clip(RoundedCornerShape(8.dp)),
+                                        color = if (progress.isExceeded) colors.coralAccent else colors.limeAccent,
                                         trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
                                         text = progress.statusText,
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (progress.isExceeded) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (progress.isExceeded) colors.coralAccent else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    if (progress.comparisonLabel.isNotBlank()) {
+                                        Text(
+                                            text = progress.comparisonLabel,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 } else {
                                     Text(
-                                        text = "Paused · Target ${goal.targetValue}",
+                                        text = "Paused · Target ${goal.targetValue} ${goal.customUnit}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -550,8 +597,12 @@ fun LedgerHistoryScreen(
                 }
             }
 
-            // Personal Milestone Ladder
+            // Personal Milestone Ladder — reflects real tracked consistency days or abstinence record
             item {
+                val primaryIsAbstinence = state.stats.primaryGoal?.goalType?.showsAbstinenceStreak ?: true
+                val metricDays = if (primaryIsAbstinence) state.stats.personalRecordDays else state.stats.longestConsistentDays
+                val metricLabel = if (primaryIsAbstinence) "Personal record" else "Longest consistent span"
+
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(
                         modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
@@ -560,15 +611,16 @@ fun LedgerHistoryScreen(
                         EditorialSectionHeader(
                             index = "02",
                             title = "Milestone Ladder",
-                            subtitle = "Personal record: ${state.stats.personalRecordDays} day(s)",
+                            accentColor = colors.amberAccent,
+                            subtitle = "$metricLabel: $metricDays day(s)",
                         )
 
                         listOf(1, 3, 7, 14, 30, 60, 90, 180).forEach { days ->
-                            val reached = state.stats.personalRecordDays >= days
+                            val reached = metricDays >= days
                             Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = if (reached) ledgerColors.sageContainer.copy(alpha = 0.65f) else MaterialTheme.colorScheme.surfaceContainerLow,
-                                border = BorderStroke(1.dp, ledgerColors.inkLine),
+                                shape = AltAsymmetricShape,
+                                color = if (reached) colors.limeContainer.copy(alpha = 0.72f) else MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, if (reached) colors.limeAccent.copy(alpha = 0.6f) else colors.inkLine),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
@@ -577,7 +629,7 @@ fun LedgerHistoryScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = "$days-Day Streak",
+                                        text = if (primaryIsAbstinence) "$days-Day Streak" else "$days Tracked Day${if (days == 1) "" else "s"}",
                                         style = MaterialTheme.typography.titleMedium,
                                     )
                                     if (reached) {
@@ -585,15 +637,15 @@ fun LedgerHistoryScreen(
                                             Icon(
                                                 Icons.Filled.CheckCircle,
                                                 contentDescription = "Reached",
-                                                tint = ledgerColors.sageAccent,
+                                                tint = colors.limeAccent,
                                                 modifier = Modifier.size(18.dp),
                                             )
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Reached", style = MaterialTheme.typography.labelMedium, color = ledgerColors.sageAccent)
+                                            Text("Reached", style = MaterialTheme.typography.labelMedium, color = colors.limeAccent)
                                         }
                                     } else {
                                         Text(
-                                            text = "${days - state.stats.currentStreakDays}d to go",
+                                            text = "${(days - metricDays).coerceAtLeast(1)}d to go",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -610,8 +662,8 @@ fun LedgerHistoryScreen(
     if (showCreateGoalSheet) {
         CreateGoalSheet(
             onDismiss = { showCreateGoalSheet = false },
-            onSave = { title, type, target, period ->
-                onSaveGoal(title, type, target, period)
+            onSave = { title, type, target, period, baseline, category, unit ->
+                onSaveGoal(title, type, target, period, baseline, category, unit)
                 showCreateGoalSheet = false
             },
         )
@@ -619,9 +671,18 @@ fun LedgerHistoryScreen(
 }
 
 @Composable
+private fun LegendDot(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(color))
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
 private fun TimelineRecordCard(
     item: TimelineItem,
     discreetMode: Boolean,
+    urgeScaleMax: Int,
     noteRevealed: Boolean,
     onToggleNoteReveal: () -> Unit,
     onEditActivity: (ActivityEntity) -> Unit,
@@ -631,12 +692,13 @@ private fun TimelineRecordCard(
     onDeleteCheckIn: (CheckInEntity) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val ledgerColors = LocalLedgerColors.current
+    val colors = LocalLedgerColors.current
+    val shape = if (item is TimelineItem.Urge) AltAsymmetricShape else AsymmetricCardShape
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+        shape = shape,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, ledgerColors.inkLine),
+        border = BorderStroke(1.dp, colors.inkLine),
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
@@ -648,19 +710,24 @@ private fun TimelineRecordCard(
                     is TimelineItem.Activity -> {
                         val cat = ActivityCategory.entries.firstOrNull { it.name == item.entity.category }
                         val title = if (discreetMode) cat?.discreetLabel ?: "Session" else cat?.label ?: item.entity.category
+                        val isRedirect = cat == ActivityCategory.OFFLINE_REDIRECT
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "ACTIVITY · ${DateUtils.dateTimeLabel(item.timestamp)}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (cat == ActivityCategory.OFFLINE_REDIRECT) ledgerColors.sageAccent else MaterialTheme.colorScheme.primary,
+                                color = if (isRedirect) colors.limeAccent else colors.coralAccent,
                             )
                             Text(
                                 text = "$title (${item.entity.durationMinutes}m)",
                                 style = MaterialTheme.typography.titleMedium,
                             )
-                            if (!item.entity.trigger.isNullOrBlank()) {
+                            val meta = buildList {
+                                if (!item.entity.trigger.isNullOrBlank()) add("Trigger: ${item.entity.trigger}")
+                                if (!item.entity.mood.isNullOrBlank()) add("Mood: ${item.entity.mood}")
+                            }.joinToString(" · ")
+                            if (meta.isNotBlank()) {
                                 Text(
-                                    text = "Trigger: ${item.entity.trigger}",
+                                    text = meta,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -676,14 +743,17 @@ private fun TimelineRecordCard(
                         }
                     }
                     is TimelineItem.Urge -> {
+                        val outcome = UrgeOutcome.entries.firstOrNull { it.name == item.entity.outcome }
+                            ?: if (item.entity.resisted) UrgeOutcome.RESISTED else UrgeOutcome.ACTED
+                        val isActed = outcome == UrgeOutcome.ACTED
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "URGE · ${DateUtils.dateTimeLabel(item.timestamp)}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (item.entity.resisted) ledgerColors.sageAccent else MaterialTheme.colorScheme.error,
+                                color = if (isActed) colors.coralAccent else colors.limeAccent,
                             )
                             Text(
-                                text = "${if (item.entity.resisted) "Resisted" else "Acted"} · Intensity ${item.entity.intensity}/10",
+                                text = "${outcome.label} · Intensity ${item.entity.intensity}/$urgeScaleMax",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
@@ -706,16 +776,18 @@ private fun TimelineRecordCard(
                             Text(
                                 text = "CHECK-IN · ${DateUtils.dateTimeLabel(item.timestamp)}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary,
+                                color = colors.lavenderAccent,
                             )
                             Text(
-                                text = "Mood: ${item.entity.mood.lowercase().replaceFirstChar { it.uppercase() }} · Urge ${item.entity.urgeIntensity}/10",
+                                text = "Mood: ${item.entity.mood.lowercase().replaceFirstChar { it.uppercase() }} · Urge ${item.entity.urgeIntensity}/$urgeScaleMax",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = if (item.entity.actedOnUrge) "Acted on urge" else "Held the line",
+                                text = if (item.entity.actedOnUrge) {
+                                    if (discreetMode) "Off-protocol" else "Acted on urge"
+                                } else "Held the line",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (item.entity.actedOnUrge) MaterialTheme.colorScheme.error else ledgerColors.sageAccent,
+                                color = if (item.entity.actedOnUrge) colors.coralAccent else colors.limeAccent,
                             )
                         }
                         IconButton(onClick = { onDeleteCheckIn(item.entity) }) {
@@ -748,93 +820,6 @@ private fun TimelineRecordCard(
                     )
                 }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun CreateGoalSheet(
-    onDismiss: () -> Unit,
-    onSave: (String, GoalType, Int, Int) -> Unit,
-) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var selectedType by remember { mutableStateOf(GoalType.ABSTINENCE_STREAK) }
-    var title by remember { mutableStateOf("") }
-    var targetValue by remember { mutableIntStateOf(7) }
-    var periodDays by remember { mutableIntStateOf(7) }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 22.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Text("NEW BOUNDARY", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-            Text("Set a measurable goal", style = MaterialTheme.typography.headlineMedium)
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                GoalType.entries.forEach { type ->
-                    val selected = selectedType == type
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable {
-                                selectedType = type
-                                targetValue = when (type) {
-                                    GoalType.ABSTINENCE_STREAK -> 7
-                                    GoalType.DAILY_LIMIT -> 1
-                                    GoalType.WEEKLY_LIMIT -> 3
-                                    GoalType.CUSTOM_TARGET -> 5
-                                }
-                            },
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(type.label, style = MaterialTheme.typography.titleMedium)
-                            Text(type.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-            }
-
-            OutlinedTextField(
-                value = title,
-                onValueChange = { title = it },
-                label = { Text("Goal title (optional)") },
-                placeholder = { Text(selectedType.label) },
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Target value: $targetValue", style = MaterialTheme.typography.titleMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { if (targetValue > 1) targetValue -= 1 }) { Text("-") }
-                    OutlinedButton(onClick = { targetValue += 1 }) { Text("+") }
-                }
-            }
-
-            Button(
-                onClick = { onSave(title, selectedType, targetValue, periodDays) },
-                modifier = Modifier.fillMaxWidth().testTag("confirm_save_goal_button"),
-                shape = RoundedCornerShape(50),
-            ) {
-                Text("Activate Goal", modifier = Modifier.padding(vertical = 6.dp))
-            }
-            Spacer(modifier = Modifier.height(18.dp))
         }
     }
 }

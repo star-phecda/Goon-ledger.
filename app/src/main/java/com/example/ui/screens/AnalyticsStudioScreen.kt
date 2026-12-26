@@ -6,6 +6,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -45,10 +47,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.model.ActivityCategory
+import com.example.domain.AnalyticsEngine
 import com.example.domain.DateUtils
 import com.example.domain.DayBucket
 import com.example.domain.WeekBucket
 import com.example.ui.LedgerUiState
+import com.example.ui.components.AsymmetricCardShape
 import com.example.ui.components.EditorialSectionHeader
 import com.example.ui.components.ExpressiveEmptyState
 import com.example.ui.components.GlassPanel
@@ -56,12 +61,13 @@ import com.example.ui.components.SurpriseWhisperBanner
 import com.example.ui.theme.LocalLedgerColors
 import kotlin.math.max
 
-private enum class ChartWindow(val label: String) {
-    WEEKLY("Weekly"),
-    MONTHLY("Monthly"),
-    TREND("14d Trend"),
+private enum class InsightsWindow(val label: String) {
+    WEEK("7 Days"),
+    MONTH("4 Weeks"),
+    INTENSITY("Urge Intensity"),
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AnalyticsStudioScreen(
     state: LedgerUiState,
@@ -71,32 +77,40 @@ fun AnalyticsStudioScreen(
 ) {
     LaunchedEffect(Unit) { onAppear() }
 
-    var selectedWindow by remember { mutableStateOf(ChartWindow.WEEKLY) }
+    var selectedWindow by remember { mutableStateOf(InsightsWindow.WEEK) }
+    var categoryFilter by remember { mutableStateOf<ActivityCategory?>(null) }
     var selectedBarIndex by remember { mutableIntStateOf(-1) }
-    val ledgerColors = LocalLedgerColors.current
+    val colors = LocalLedgerColors.current
+
+    val scopedStats = remember(state.activities, state.urges, state.checkIns, state.goals, categoryFilter) {
+        AnalyticsEngine.compute(
+            activities = state.activities,
+            urges = state.urges,
+            checkIns = state.checkIns,
+            goals = state.goals,
+            categoryFilter = categoryFilter,
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 110.dp),
+        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 116.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         item {
             Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth()) {
                     Text(
-                        text = "STUDIO // PATTERNS",
+                        text = "INSIGHTS // STUDIO",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = colors.lavenderAccent,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Analytics Studio",
-                        style = MaterialTheme.typography.displaySmall,
-                    )
+                    Text("Insights Studio", style = MaterialTheme.typography.displaySmall)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Interactive telemetry strictly derived from your local ledger.",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = "Observed patterns from stored records only. Not medical or diagnostic advice.",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -108,6 +122,8 @@ fun AnalyticsStudioScreen(
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     SurpriseWhisperBanner(
                         message = state.surpriseMessage,
+                        expression = state.surpriseExpression,
+                        mascotEnabled = state.settings.mascotEnabled,
                         reducedMotion = state.settings.reducedMotion,
                         onDismiss = onDismissSurprise,
                         modifier = Modifier.widthIn(max = 640.dp),
@@ -116,12 +132,14 @@ fun AnalyticsStudioScreen(
             }
         }
 
-        if (!state.stats.hasAnyData) {
+        if (!scopedStats.hasAnyData) {
             item {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     ExpressiveEmptyState(
-                        title = "Charts waiting for real receipts",
-                        subtitle = "Analytics Studio never displays synthetic data. Log an urge, check-in, or session to inspect trends and triggers.",
+                        title = "Insufficient data for charts",
+                        subtitle = "Insights Studio never invents trends. Log real activities, urges, or check-ins to unlock interactive analytics.",
+                        mascotEnabled = state.settings.mascotEnabled,
+                        reducedMotion = state.settings.reducedMotion,
                         actionLabel = "Log First Check-In",
                         onAction = onOpenCheckIn,
                         modifier = Modifier.widthIn(max = 640.dp),
@@ -129,11 +147,35 @@ fun AnalyticsStudioScreen(
                 }
             }
         } else {
-            // Activity & Urges Interactive Chart Card
+            // Category filter strip
+            item {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    FlowRow(
+                        modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FilterChip(
+                            selected = categoryFilter == null,
+                            onClick = { categoryFilter = null; selectedBarIndex = -1 },
+                            label = { Text("All Categories") },
+                        )
+                        ActivityCategory.entries.filter { it != ActivityCategory.OFFLINE_REDIRECT }.forEach { cat ->
+                            FilterChip(
+                                selected = categoryFilter == cat,
+                                onClick = { categoryFilter = if (categoryFilter == cat) null else cat; selectedBarIndex = -1 },
+                                label = { Text(if (state.settings.discreetMode) cat.discreetLabel else cat.label) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Main Interactive Chart Panel
             item {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     GlassPanel(
-                        shape = RoundedCornerShape(28.dp),
+                        shape = AsymmetricCardShape,
                         strong = true,
                         modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
                     ) {
@@ -142,47 +184,39 @@ fun AnalyticsStudioScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                ChartWindow.entries.forEach { window ->
+                                InsightsWindow.entries.forEach { w ->
                                     FilterChip(
-                                        selected = selectedWindow == window,
-                                        onClick = {
-                                            selectedWindow = window
-                                            selectedBarIndex = -1
-                                        },
-                                        label = { Text(window.label) },
-                                        modifier = Modifier.testTag("chart_tab_${window.name.lowercase()}"),
+                                        selected = selectedWindow == w,
+                                        onClick = { selectedWindow = w; selectedBarIndex = -1 },
+                                        label = { Text(w.label) },
+                                        modifier = Modifier.testTag("chart_tab_${w.name.lowercase()}"),
                                     )
                                 }
                             }
                             Spacer(modifier = Modifier.height(14.dp))
 
                             when (selectedWindow) {
-                                ChartWindow.WEEKLY -> {
-                                    WeeklyInteractiveBarChart(
-                                        buckets = state.stats.weeklyBuckets,
-                                        selectedIndex = selectedBarIndex,
-                                        onSelectIndex = { selectedBarIndex = it },
-                                    )
-                                }
-                                ChartWindow.MONTHLY -> {
-                                    MonthlyInteractiveBarChart(
-                                        buckets = state.stats.monthlyBuckets,
-                                        selectedIndex = selectedBarIndex,
-                                        onSelectIndex = { selectedBarIndex = it },
-                                    )
-                                }
-                                ChartWindow.TREND -> {
-                                    TrendLineChart(
-                                        buckets = state.stats.frequencyTrend14Days,
-                                    )
-                                }
+                                InsightsWindow.WEEK -> WeeklyBarsChart(
+                                    buckets = scopedStats.weeklyBuckets,
+                                    selectedIndex = selectedBarIndex,
+                                    onSelect = { selectedBarIndex = it },
+                                )
+                                InsightsWindow.MONTH -> MonthlyBarsChart(
+                                    buckets = scopedStats.monthlyBuckets,
+                                    selectedIndex = selectedBarIndex,
+                                    onSelect = { selectedBarIndex = it },
+                                )
+                                InsightsWindow.INTENSITY -> UrgeIntensityLineChart(
+                                    buckets = scopedStats.frequencyTrend14Days,
+                                    maxScale = state.settings.urgeScaleMax,
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // Urge Resistance Ring + Peak Hour
+            // Period Comparison & Resistance Ring
             item {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(
@@ -191,77 +225,51 @@ fun AnalyticsStudioScreen(
                     ) {
                         EditorialSectionHeader(
                             index = "01",
-                            title = "Urge Resistance",
+                            title = "Resistance & Comparison",
+                            accentColor = colors.limeAccent,
                         )
-
                         Surface(
                             shape = RoundedCornerShape(24.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            border = BorderStroke(1.dp, ledgerColors.inkLine),
+                            border = BorderStroke(1.dp, colors.inkLine),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(20.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                val rate = state.stats.resistanceRatePercent ?: 0
-                                val sage = ledgerColors.sageAccent
-                                val terracotta = MaterialTheme.colorScheme.primary
+                            Row(modifier = Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                                val rate = scopedStats.resistanceRatePercent ?: 0
                                 val track = MaterialTheme.colorScheme.surfaceContainerHighest
-
-                                Box(
-                                    modifier = Modifier.size(96.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
+                                Box(modifier = Modifier.size(92.dp), contentAlignment = Alignment.Center) {
                                     Canvas(modifier = Modifier.fillMaxSize()) {
                                         val stroke = 11.dp.toPx()
                                         val inset = stroke / 2f
                                         val sz = Size(size.width - stroke, size.height - stroke)
-                                        drawArc(
-                                            color = if (state.stats.resistanceRatePercent == null) track else terracotta.copy(alpha = 0.35f),
-                                            startAngle = -90f,
-                                            sweepAngle = 360f,
-                                            useCenter = false,
-                                            topLeft = Offset(inset, inset),
-                                            size = sz,
-                                            style = Stroke(width = stroke, cap = StrokeCap.Round),
-                                        )
-                                        if (state.stats.resistanceRatePercent != null) {
-                                            drawArc(
-                                                color = sage,
-                                                startAngle = -90f,
-                                                sweepAngle = 360f * (rate / 100f),
-                                                useCenter = false,
-                                                topLeft = Offset(inset, inset),
-                                                size = sz,
-                                                style = Stroke(width = stroke, cap = StrokeCap.Round),
-                                            )
+                                        drawArc(track, -90f, 360f, false, Offset(inset, inset), sz, style = Stroke(stroke, cap = StrokeCap.Round))
+                                        if (scopedStats.resistanceRatePercent != null) {
+                                            drawArc(colors.limeAccent, -90f, 360f * (rate / 100f), false, Offset(inset, inset), sz, style = Stroke(stroke, cap = StrokeCap.Round))
                                         }
                                     }
                                     Text(
-                                        text = state.stats.resistanceRatePercent?.let { "$it%" } ?: "—",
+                                        text = scopedStats.resistanceRatePercent?.let { "$it%" } ?: "—",
                                         style = MaterialTheme.typography.titleLarge,
                                         fontWeight = FontWeight.Bold,
                                     )
                                 }
-
                                 Spacer(modifier = Modifier.width(18.dp))
-
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("Resisted: ${scopedStats.totalResistedUrges} / ${scopedStats.totalUrges}", style = MaterialTheme.typography.titleMedium)
                                     Text(
-                                        text = "Resisted: ${state.stats.totalResistedUrges} · Acted: ${state.stats.totalActedUrges}",
-                                        style = MaterialTheme.typography.titleMedium,
+                                        "7d sessions: ${scopedStats.weekSessionCount} vs prior 7d: ${scopedStats.prevWeekSessionCount}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.skyAccent,
                                     )
                                     Text(
-                                        text = state.stats.peakHourLabel?.let { "Peak activity window: $it" }
-                                            ?: "Log timed entries to detect peak hour",
+                                        scopedStats.peakHourLabel?.let { "Peak logged window: $it" } ?: "Need 2+ timed logs for peak hour",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        text = "Sessions logged: ${state.stats.totalSessionsExcludingRedirects}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        "Personal best streak: ${scopedStats.personalRecordDays}d",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.amberAccent,
                                     )
                                 }
                             }
@@ -270,7 +278,7 @@ fun AnalyticsStudioScreen(
                 }
             }
 
-            // Trigger Pattern Breakdown
+            // Trigger Breakdown
             item {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(
@@ -279,54 +287,40 @@ fun AnalyticsStudioScreen(
                     ) {
                         EditorialSectionHeader(
                             index = "02",
-                            title = "Trigger Patterns",
-                            subtitle = "What sets off your impulses most often",
+                            title = "Trigger Breakdown",
+                            accentColor = colors.amberAccent,
                         )
-
-                        if (state.stats.triggerBreakdown.isEmpty()) {
+                        if (scopedStats.triggerBreakdown.isEmpty()) {
                             Surface(
-                                shape = RoundedCornerShape(20.dp),
+                                shape = RoundedCornerShape(18.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    text = "No trigger tags recorded yet. Add triggers in Check-Ins or Urges to populate this breakdown.",
+                                    "No trigger tags logged yet.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(18.dp),
+                                    modifier = Modifier.padding(16.dp),
                                 )
                             }
                         } else {
                             Surface(
-                                shape = RoundedCornerShape(24.dp),
+                                shape = RoundedCornerShape(22.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                border = BorderStroke(1.dp, ledgerColors.inkLine),
+                                border = BorderStroke(1.dp, colors.inkLine),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(18.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    state.stats.triggerBreakdown.take(6).forEach { trigger ->
+                                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    scopedStats.triggerBreakdown.take(6).forEach { trig ->
                                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                            ) {
-                                                Text(trigger.name, style = MaterialTheme.typography.titleSmall)
-                                                Text(
-                                                    text = "${trigger.count}x (${(trigger.fraction * 100).toInt()}%)",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                )
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Text(trig.name, style = MaterialTheme.typography.titleSmall)
+                                                Text("${trig.count}x · ${(trig.fraction * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = colors.amberAccent)
                                             }
                                             LinearProgressIndicator(
-                                                progress = { trigger.fraction },
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(8.dp)
-                                                    .clip(RoundedCornerShape(50)),
-                                                color = MaterialTheme.colorScheme.secondary,
+                                                progress = { trig.fraction },
+                                                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(50)),
+                                                color = colors.coralAccent,
                                                 trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                                             )
                                         }
@@ -338,53 +332,31 @@ fun AnalyticsStudioScreen(
                 }
             }
 
-            // Goal Completion Summary
-            if (state.stats.goalProgress.isNotEmpty()) {
+            // Observed Patterns vs Possible Context
+            if (scopedStats.observations.isNotEmpty()) {
                 item {
                     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Column(
                             modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             EditorialSectionHeader(
                                 index = "03",
-                                title = "Goal Completion",
+                                title = "Observed Patterns",
+                                accentColor = colors.skyAccent,
+                                subtitle = "Fact separated from possible explanation",
                             )
-                            state.stats.goalProgress.forEach { goal ->
+                            scopedStats.observations.forEach { obs ->
                                 Surface(
                                     shape = RoundedCornerShape(20.dp),
                                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    border = BorderStroke(1.dp, ledgerColors.inkLine),
+                                    border = BorderStroke(1.dp, colors.inkLine),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Column(modifier = Modifier.padding(16.dp)) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Text(goal.goal.title, style = MaterialTheme.typography.titleMedium)
-                                            Text(
-                                                text = "${(goal.progressFraction * 100).toInt()}%",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = if (goal.isExceeded) MaterialTheme.colorScheme.error else ledgerColors.sageAccent,
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.height(6.dp))
-                                        LinearProgressIndicator(
-                                            progress = { goal.progressFraction },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(8.dp)
-                                                .clip(RoundedCornerShape(50)),
-                                            color = if (goal.isExceeded) MaterialTheme.colorScheme.error else ledgerColors.sageAccent,
-                                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                        )
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(
-                                            goal.statusText,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(obs.title, style = MaterialTheme.typography.titleMedium, color = colors.skyAccent)
+                                        Text("Observed: ${obs.observedFact}", style = MaterialTheme.typography.bodyMedium)
+                                        Text("Possible context: ${obs.possibleContext}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
                             }
@@ -397,243 +369,129 @@ fun AnalyticsStudioScreen(
 }
 
 @Composable
-private fun WeeklyInteractiveBarChart(
+private fun WeeklyBarsChart(
     buckets: List<DayBucket>,
     selectedIndex: Int,
-    onSelectIndex: (Int) -> Unit,
+    onSelect: (Int) -> Unit,
 ) {
-    val ledgerColors = LocalLedgerColors.current
-    val terracotta = MaterialTheme.colorScheme.primary
-    val sage = ledgerColors.sageAccent
-    val gridColor = ledgerColors.inkLine
-    val maxVal = max(
-        1,
-        buckets.maxOfOrNull { max(it.sessionCount, it.resistedUrgeCount) } ?: 1,
-    )
+    val colors = LocalLedgerColors.current
+    val maxVal = max(1, buckets.maxOfOrNull { max(it.sessionCount, it.resistedUrgeCount) } ?: 1)
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text("Last 7 Days · Tap a column", style = MaterialTheme.typography.titleMedium)
-            Text(
-                text = "Terracotta: Sessions · Sage: Resisted",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
+        Text("Coral: Sessions · Lime: Urges held", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(160.dp)
+                .height(164.dp)
                 .pointerInput(buckets) {
                     detectTapGestures { tap ->
                         if (buckets.isNotEmpty()) {
-                            val slotW = size.width / buckets.size.toFloat()
-                            val idx = (tap.x / slotW).toInt().coerceIn(0, buckets.lastIndex)
-                            onSelectIndex(if (selectedIndex == idx) -1 else idx)
+                            val idx = (tap.x / (size.width / buckets.size.toFloat())).toInt().coerceIn(0, buckets.lastIndex)
+                            onSelect(if (selectedIndex == idx) -1 else idx)
                         }
                     }
                 },
         ) {
             if (buckets.isEmpty()) return@Canvas
             val slotW = size.width / buckets.size.toFloat()
-            val barW = (slotW * 0.24f).coerceAtLeast(8.dp.toPx())
-            val chartH = size.height - 12.dp.toPx()
+            val barW = (slotW * 0.25f).coerceAtLeast(8.dp.toPx())
+            val chartH = size.height - 10.dp.toPx()
 
-            // Baseline
-            drawLine(
-                color = gridColor,
-                start = Offset(0f, chartH),
-                end = Offset(size.width, chartH),
-                strokeWidth = 1.dp.toPx(),
-            )
-
-            buckets.forEachIndexed { idx, bucket ->
-                val centerX = slotW * idx + slotW / 2f
-                val isSelected = idx == selectedIndex
-                val sHeight = (bucket.sessionCount.toFloat() / maxVal.toFloat()) * (chartH - 12.dp.toPx())
-                val rHeight = (bucket.resistedUrgeCount.toFloat() / maxVal.toFloat()) * (chartH - 12.dp.toPx())
-
-                if (isSelected) {
-                    drawRoundRect(
-                        color = gridColor.copy(alpha = 0.22f),
-                        topLeft = Offset(slotW * idx + 4.dp.toPx(), 0f),
-                        size = Size(slotW - 8.dp.toPx(), chartH),
-                        cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx()),
-                    )
+            drawLine(colors.inkLine, Offset(0f, chartH), Offset(size.width, chartH), strokeWidth = 1.dp.toPx())
+            buckets.forEachIndexed { idx, b ->
+                val cx = slotW * idx + slotW / 2f
+                val sH = max((b.sessionCount.toFloat() / maxVal) * (chartH - 12.dp.toPx()), 4.dp.toPx())
+                val rH = max((b.resistedUrgeCount.toFloat() / maxVal) * (chartH - 12.dp.toPx()), 4.dp.toPx())
+                if (idx == selectedIndex) {
+                    drawRoundRect(colors.lavenderAccent.copy(alpha = 0.14f), Offset(slotW * idx + 4.dp.toPx(), 0f), Size(slotW - 8.dp.toPx(), chartH), CornerRadius(12.dp.toPx()))
                 }
-
-                // Sessions bar
-                val actualSH = max(sHeight, 4.dp.toPx())
-                drawRoundRect(
-                    color = if (bucket.sessionCount > 0) terracotta else terracotta.copy(alpha = 0.16f),
-                    topLeft = Offset(centerX - barW - 2.dp.toPx(), chartH - actualSH),
-                    size = Size(barW, actualSH),
-                    cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
-                )
-
-                // Resisted bar
-                val actualRH = max(rHeight, 4.dp.toPx())
-                drawRoundRect(
-                    color = if (bucket.resistedUrgeCount > 0) sage else sage.copy(alpha = 0.16f),
-                    topLeft = Offset(centerX + 2.dp.toPx(), chartH - actualRH),
-                    size = Size(barW, actualRH),
-                    cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
-                )
+                drawRoundRect(if (b.sessionCount > 0) colors.coralAccent else colors.coralAccent.copy(alpha = 0.18f), Offset(cx - barW - 2.dp.toPx(), chartH - sH), Size(barW, sH), CornerRadius(6.dp.toPx()))
+                drawRoundRect(if (b.resistedUrgeCount > 0) colors.limeAccent else colors.limeAccent.copy(alpha = 0.18f), Offset(cx + 2.dp.toPx(), chartH - rH), Size(barW, rH), CornerRadius(6.dp.toPx()))
             }
         }
-
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceAround) {
             buckets.forEachIndexed { idx, b ->
-                Text(
-                    text = b.shortLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (idx == selectedIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Text(b.shortLabel, style = MaterialTheme.typography.labelSmall, color = if (idx == selectedIndex) colors.coralAccent else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-
         if (selectedIndex in buckets.indices) {
             val b = buckets[selectedIndex]
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = "${DateUtils.monthDayLabel(b.epochDay)}: ${b.sessionCount} session(s), ${b.resistedUrgeCount} urge(s) resisted, ${b.actedUrgeCount} acted.",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(12.dp),
-                )
+            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+                Text("${DateUtils.monthDayLabel(b.epochDay)}: ${b.sessionCount} session(s) · ${b.resistedUrgeCount} resisted · ${b.checkInCount} check-in(s)", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
             }
         }
     }
 }
 
 @Composable
-private fun MonthlyInteractiveBarChart(
+private fun MonthlyBarsChart(
     buckets: List<WeekBucket>,
     selectedIndex: Int,
-    onSelectIndex: (Int) -> Unit,
+    onSelect: (Int) -> Unit,
 ) {
-    val ledgerColors = LocalLedgerColors.current
-    val terracotta = MaterialTheme.colorScheme.primary
-    val sage = ledgerColors.sageAccent
-    val gridColor = ledgerColors.inkLine
+    val colors = LocalLedgerColors.current
     val maxVal = max(1, buckets.maxOfOrNull { max(it.sessionCount, it.resistedCount) } ?: 1)
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("Last 4 Weeks · Tap a week", style = MaterialTheme.typography.titleMedium)
-
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(160.dp)
+                .height(164.dp)
                 .pointerInput(buckets) {
                     detectTapGestures { tap ->
                         if (buckets.isNotEmpty()) {
-                            val slotW = size.width / buckets.size.toFloat()
-                            val idx = (tap.x / slotW).toInt().coerceIn(0, buckets.lastIndex)
-                            onSelectIndex(if (selectedIndex == idx) -1 else idx)
+                            val idx = (tap.x / (size.width / buckets.size.toFloat())).toInt().coerceIn(0, buckets.lastIndex)
+                            onSelect(if (selectedIndex == idx) -1 else idx)
                         }
                     }
                 },
         ) {
             if (buckets.isEmpty()) return@Canvas
             val slotW = size.width / buckets.size.toFloat()
-            val barW = (slotW * 0.24f).coerceAtLeast(12.dp.toPx())
-            val chartH = size.height - 12.dp.toPx()
-
-            drawLine(
-                color = gridColor,
-                start = Offset(0f, chartH),
-                end = Offset(size.width, chartH),
-                strokeWidth = 1.dp.toPx(),
-            )
-
-            buckets.forEachIndexed { idx, bucket ->
-                val centerX = slotW * idx + slotW / 2f
-                val sHeight = max((bucket.sessionCount.toFloat() / maxVal.toFloat()) * (chartH - 12.dp.toPx()), 4.dp.toPx())
-                val rHeight = max((bucket.resistedCount.toFloat() / maxVal.toFloat()) * (chartH - 12.dp.toPx()), 4.dp.toPx())
-
-                drawRoundRect(
-                    color = if (bucket.sessionCount > 0) terracotta else terracotta.copy(alpha = 0.16f),
-                    topLeft = Offset(centerX - barW - 3.dp.toPx(), chartH - sHeight),
-                    size = Size(barW, sHeight),
-                    cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx()),
-                )
-                drawRoundRect(
-                    color = if (bucket.resistedCount > 0) sage else sage.copy(alpha = 0.16f),
-                    topLeft = Offset(centerX + 3.dp.toPx(), chartH - rHeight),
-                    size = Size(barW, rHeight),
-                    cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx()),
-                )
+            val barW = (slotW * 0.25f).coerceAtLeast(12.dp.toPx())
+            val chartH = size.height - 10.dp.toPx()
+            drawLine(colors.inkLine, Offset(0f, chartH), Offset(size.width, chartH), strokeWidth = 1.dp.toPx())
+            buckets.forEachIndexed { idx, b ->
+                val cx = slotW * idx + slotW / 2f
+                val sH = max((b.sessionCount.toFloat() / maxVal) * (chartH - 12.dp.toPx()), 4.dp.toPx())
+                val rH = max((b.resistedCount.toFloat() / maxVal) * (chartH - 12.dp.toPx()), 4.dp.toPx())
+                drawRoundRect(if (b.sessionCount > 0) colors.coralAccent else colors.coralAccent.copy(alpha = 0.18f), Offset(cx - barW - 3.dp.toPx(), chartH - sH), Size(barW, sH), CornerRadius(7.dp.toPx()))
+                drawRoundRect(if (b.resistedCount > 0) colors.limeAccent else colors.limeAccent.copy(alpha = 0.18f), Offset(cx + 3.dp.toPx(), chartH - rH), Size(barW, rH), CornerRadius(7.dp.toPx()))
             }
         }
-
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceAround) {
             buckets.forEachIndexed { idx, b ->
-                Text(
-                    text = b.label,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (idx == selectedIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Text(b.label, style = MaterialTheme.typography.labelSmall, color = if (idx == selectedIndex) colors.coralAccent else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-
         if (selectedIndex in buckets.indices) {
             val b = buckets[selectedIndex]
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = "${b.label}: ${b.sessionCount} logged session(s) · ${b.resistedCount} of ${b.totalUrges} urges resisted.",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(12.dp),
-                )
+            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+                Text("${b.label}: ${b.sessionCount} session(s) · ${b.resistedCount} of ${b.totalUrges} urges resisted", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
             }
         }
     }
 }
 
 @Composable
-private fun TrendLineChart(buckets: List<DayBucket>) {
-    val terracotta = MaterialTheme.colorScheme.primary
-    val brass = MaterialTheme.colorScheme.secondary
-    val gridColor = LocalLedgerColors.current.inkLine
-    val maxVal = max(1, buckets.maxOfOrNull { it.sessionCount + it.actedUrgeCount } ?: 1)
-
+private fun UrgeIntensityLineChart(
+    buckets: List<DayBucket>,
+    maxScale: Int,
+) {
+    val colors = LocalLedgerColors.current
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("14-Day Frequency Trend", style = MaterialTheme.typography.titleMedium)
-
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(160.dp),
-        ) {
+        Text("14-Day Average Urge Intensity (0–$maxScale)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Canvas(modifier = Modifier.fillMaxWidth().height(164.dp)) {
             if (buckets.size < 2) return@Canvas
-            val chartH = size.height - 16.dp.toPx()
+            val chartH = size.height - 14.dp.toPx()
             val stepX = size.width / (buckets.size - 1).toFloat()
-
-            drawLine(
-                color = gridColor,
-                start = Offset(0f, chartH),
-                end = Offset(size.width, chartH),
-                strokeWidth = 1.dp.toPx(),
-            )
+            drawLine(colors.inkLine, Offset(0f, chartH), Offset(size.width, chartH), strokeWidth = 1.dp.toPx())
 
             val linePath = Path()
             val fillPath = Path()
-
-            buckets.forEachIndexed { idx, bucket ->
+            buckets.forEachIndexed { idx, b ->
                 val x = idx * stepX
-                val total = bucket.sessionCount + bucket.actedUrgeCount
-                val y = chartH - ((total.toFloat() / maxVal.toFloat()) * (chartH - 18.dp.toPx()))
+                val y = chartH - ((b.avgUrgeIntensity / maxScale.toFloat()).coerceIn(0f, 1f) * (chartH - 16.dp.toPx()))
                 if (idx == 0) {
                     linePath.moveTo(x, y)
                     fillPath.moveTo(x, chartH)
@@ -647,31 +505,16 @@ private fun TrendLineChart(buckets: List<DayBucket>) {
                     fillPath.close()
                 }
             }
-
-            drawPath(
-                path = fillPath,
-                brush = Brush.verticalGradient(
-                    colors = listOf(terracotta.copy(alpha = 0.25f), Color.Transparent),
-                ),
-            )
-            drawPath(
-                path = linePath,
-                color = terracotta,
-                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
-            )
-
-            buckets.forEachIndexed { idx, bucket ->
-                val x = idx * stepX
-                val total = bucket.sessionCount + bucket.actedUrgeCount
-                val y = chartH - ((total.toFloat() / maxVal.toFloat()) * (chartH - 18.dp.toPx()))
-                drawCircle(
-                    color = if (total > 0) brass else terracotta,
-                    radius = if (total > 0) 4.5.dp.toPx() else 2.5.dp.toPx(),
-                    center = Offset(x, y),
-                )
+            drawPath(fillPath, Brush.verticalGradient(listOf(colors.lavenderAccent.copy(alpha = 0.28f), Color.Transparent)))
+            drawPath(linePath, colors.lavenderAccent, style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round))
+            buckets.forEachIndexed { idx, b ->
+                if (b.avgUrgeIntensity > 0f) {
+                    val x = idx * stepX
+                    val y = chartH - ((b.avgUrgeIntensity / maxScale.toFloat()).coerceIn(0f, 1f) * (chartH - 16.dp.toPx()))
+                    drawCircle(colors.amberAccent, radius = 4.5.dp.toPx(), center = Offset(x, y))
+                }
             }
         }
-
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(buckets.firstOrNull()?.shortLabel ?: "", style = MaterialTheme.typography.labelSmall)
             Text("Today", style = MaterialTheme.typography.labelSmall)
